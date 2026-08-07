@@ -24,8 +24,21 @@ export default function LegsDenseGrid({
     "OTM4",
     "OTM5",
   ];
-  const tgtTypes = enums?.target_sl_types || ["None", "Premium", "Premium%", "UnderlyingPoints"];
-  const onActions = enums?.on_actions || ["None", "SqOff", "ReExecute", "ReEntry"];
+  const tgtTypes = enums?.target_sl_types || [
+    "None",
+    "Premium",
+    "AbsolutePremium",
+    "Underlying",
+    "CombinedProfit",
+    "CombinedLoss",
+  ];
+  const onActions = enums?.on_actions || [
+    "None",
+    "SqOff_Current_Portfolio",
+    "ReExecute",
+    "ReEntry",
+    "Keep_Leg_Running",
+  ];
 
   return (
     <div className="legs-dense">

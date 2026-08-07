@@ -74,7 +74,7 @@ class PortfolioEngine:
             "DEFAULT": StrategyTag(
                 name="DEFAULT",
                 defaults=StrategyGroupDefaults(
-                    product="MIS",
+                    product="NRML",
                     buy_trades_first=True,
                     tgt_sl_on_per_lot=True,
                     move_sl_to_cost=True,
@@ -104,7 +104,7 @@ class PortfolioEngine:
                 name="SCALPING",
                 max_loss=5000,
                 defaults=StrategyGroupDefaults(
-                    product="MIS",
+                    product="NRML",
                     buy_trades_first=True,
                     tgt_sl_on_per_lot=True,
                     move_sl_to_cost=True,
@@ -383,7 +383,16 @@ class PortfolioEngine:
             config.range_breakout.enabled = bool(data["range_breakout_enabled"])
         if "dynamic_hedge_enabled" in data:
             config.dynamic_hedge.enabled = bool(data["dynamic_hedge_enabled"])
-
+        if "hedge_min_distance" in data:
+            config.dynamic_hedge.min_hedge_distance = int(data["hedge_min_distance"])
+        if "hedge_max_distance" in data:
+            config.dynamic_hedge.max_hedge_distance = int(data["hedge_max_distance"])
+        if "hedge_max_premium" in data:
+            config.dynamic_hedge.max_premium = float(data["hedge_max_premium"])
+        if "hedge_unsatisfied_action" in data:
+            config.dynamic_hedge.unsatisfied_action = data["hedge_unsatisfied_action"]
+        if "execute_legs_delay_seconds" in data:
+            config.other.execute_legs_delay_seconds = float(data["execute_legs_delay_seconds"])
         if "reexecute_count" in data:
             config.other.reexecute_count = int(data["reexecute_count"])
         if "order_slicing" in data:
@@ -424,6 +433,11 @@ class PortfolioEngine:
                 leg.on_sl = _enum(OnAction, data["on_sl"])
             if "default_lots" in data:
                 leg.lots = int(data["default_lots"])
+            if "leg_wait_and_trade" in data and not leg.hedge_required:
+                leg.wait_and_trade = data["leg_wait_and_trade"] or None
+            if data.get("dynamic_hedge_enabled"):
+                # mark far OTM buys as needing hedge resolution when tag enables hedge
+                pass
         return config
 
     def apply_tag_defaults_to_group(self, tag_name: str) -> list[str]:

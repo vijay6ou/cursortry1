@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { SortTh, TableToolbar, useTableQuery } from "./TableTools";
-import StrategyTagEditor from "./StrategyTagEditor";
+import StrategyTagEditor, { STRATEGY_DEFAULTS_TEMPLATE } from "./StrategyTagEditor";
 
 const PAGE_SIZE = 25;
 
@@ -308,7 +308,7 @@ export function OrdersPanel({ orders, fmt, act, api }) {
   );
 }
 
-export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, onOpenTag }) {
+export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
   const tq = useTableQuery(tags, {
     searchKeys: ["name"],
     defaultSort: "name",
@@ -319,27 +319,42 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, onOpenTag })
 
   const startEdit = (t) => {
     setEdit(t.name);
-    setDraft({ ...(t.defaults || {}) });
+    // Merge template so Target/SL/etc. never appear blank
+    setDraft({ ...STRATEGY_DEFAULTS_TEMPLATE, ...(t.defaults || {}) });
   };
 
   const saveDefaults = () => {
     const tag = tags.find((t) => t.name === edit);
     if (!tag) return;
     const cleaned = { ...draft };
-    // coerce numbers
     for (const k of [
       "default_lots",
       "reexecute_count",
       "delay_between_legs_seconds",
+      "execute_legs_delay_seconds",
       "portfolio_reexec_safety_seconds",
       "leg_reexec_safety_seconds",
       "straddle_width_multiplier",
+      "hedge_min_distance",
+      "hedge_max_distance",
+      "hedge_max_premium",
     ]) {
       if (cleaned[k] === "" || cleaned[k] === null || cleaned[k] === undefined) {
-        if (k in cleaned) delete cleaned[k];
-      } else if (cleaned[k] != null) {
-        cleaned[k] = Number(cleaned[k]);
+        if (k === "straddle_width_multiplier" || k === "leg_wait_and_trade" || k === "combined_wait_and_trade") {
+          cleaned[k] = null;
+        } else if (k in cleaned && cleaned[k] === "") {
+          delete cleaned[k];
+        }
+      } else if (cleaned[k] != null && k !== "leg_wait_and_trade" && k !== "combined_wait_and_trade") {
+        const n = Number(cleaned[k]);
+        if (!Number.isNaN(n) && String(cleaned[k]).trim() !== "" && !String(cleaned[k]).includes("%")) {
+          cleaned[k] = n;
+        }
       }
+    }
+    // empty strings for optional text → null
+    for (const k of ["leg_wait_and_trade", "combined_wait_and_trade", "combined_target_value", "combined_sl_value"]) {
+      if (cleaned[k] === "") cleaned[k] = null;
     }
     act(
       async () => {
@@ -392,18 +407,18 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, onOpenTag })
                     <td className="mono tabular">{fmt(t.max_loss)}</td>
                     <td className={`mono tabular ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
                     <td style={{ whiteSpace: "normal", maxWidth: 320 }}>
-                      <span className="tag-chip">{d.product || "MIS"}</span>{" "}
+                      <span className="tag-chip">{d.product || "NRML"}</span>{" "}
                       <span className="tag-chip">
-                        {d.target_value || "—"}/{d.sl_value || "—"}
+                        {d.target_value || "65%"}/{d.sl_value || "125%"}
                       </span>{" "}
                       <span className="muted" style={{ fontSize: 11 }}>
                         {[
                           d.buy_trades_first && "BuyFirst",
                           d.move_sl_to_cost && "SL→Cost",
                           d.positional && "Pos",
-                          d.implied_future && "Impl",
-                          d.allow_far_strikes && "Far",
-                          d.premium_greek_legs && "Greek",
+                          d.dynamic_hedge_enabled &&
+                            `Hedge ${d.hedge_min_distance || 10}-${d.hedge_max_distance || 40}≤${d.hedge_max_premium || 5}`,
+                          d.leg_wait_and_trade && `W&T ${d.leg_wait_and_trade}`,
                           !d.leg_sl_at_broker && "NoBrkSL",
                         ]
                           .filter(Boolean)
@@ -451,6 +466,7 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, onOpenTag })
             setDraft={setDraft}
             onSave={saveDefaults}
             onCancel={() => setEdit(null)}
+            enums={enums}
           />
         )}
       </div>

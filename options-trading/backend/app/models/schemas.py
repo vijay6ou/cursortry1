@@ -402,7 +402,7 @@ class StrategyGroupDefaults(BaseModel):
     """Full shared settings for a strategy tag — cascaded onto every portfolio in the group."""
 
     # —— Portfolio flags (checkboxes) ——
-    product: Optional[str] = "MIS"
+    product: Optional[str] = "NRML"
     buy_trades_first: Optional[bool] = True
     tgt_sl_on_per_lot: Optional[bool] = True
     move_sl_to_cost: Optional[bool] = True
@@ -434,6 +434,7 @@ class StrategyGroupDefaults(BaseModel):
     sl_value: Optional[str] = "125%"
     on_target: Optional[str] = "SqOff_Current_Portfolio"
     on_sl: Optional[str] = "SqOff_Current_Portfolio"
+    leg_wait_and_trade: Optional[str] = None  # e.g. "-1%" applied to all non-hedge legs
 
     # —— Combined target / SL ——
     combined_target_type: Optional[str] = "None"
@@ -443,18 +444,28 @@ class StrategyGroupDefaults(BaseModel):
     combined_sl_value: Optional[str] = None
     combined_on_sl: Optional[str] = "None"
 
-    # —— Extra / range / hedge ——
+    # —— Wait & trade / timing ——
     combined_wait_and_trade: Optional[str] = None
     force_other_legs_on_wt: Optional[bool] = False
-    range_breakout_enabled: Optional[bool] = False
+    delay_between_legs_seconds: Optional[float] = 0.0
+    execute_legs_delay_seconds: Optional[float] = 0.0
+    trail_wait_and_trade: Optional[bool] = False
+
+    # —— Dynamic hedge (BUY far OTM, low premium) ——
     dynamic_hedge_enabled: Optional[bool] = False
+    hedge_min_distance: Optional[int] = 10  # strikes from ATM
+    hedge_max_distance: Optional[int] = 40
+    hedge_max_premium: Optional[float] = 5.0
+    hedge_unsatisfied_action: Optional[str] = "StopPortfolio"  # StopPortfolio | ContinueWithoutHedge
+    hedge_prefer_side: Optional[str] = "OTM"  # ITM | OTM | BOTH
+
+    # —— Range / extra ——
+    range_breakout_enabled: Optional[bool] = False
 
     # —— Other / reexecute / monitoring ——
     reexecute_count: Optional[int] = 3
     order_slicing: Optional[str] = "NotReqd"
-    trail_wait_and_trade: Optional[bool] = False
     straddle_width_multiplier: Optional[float] = None
-    delay_between_legs_seconds: Optional[float] = 0.0
     on_target_action_on: Optional[str] = "OnTarget_N_Trailing_Both"
     on_sl_action_on: Optional[str] = "OnSL_N_Trailing_Both"
     portfolio_reexec_safety_seconds: Optional[float] = 5.0

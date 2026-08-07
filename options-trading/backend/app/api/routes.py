@@ -696,10 +696,21 @@ def meta_enums():
         "execution_modes": vals(e.PortfolioExecutionMode),
         "order_types": vals(e.OrderType),
         "legs_execution": vals(e.LegsExecution),
+        "on_leg_fail": vals(e.OnLegFail),
+        "order_slicing": vals(e.OrderSlicing),
+        "on_target_action_on": vals(e.OnTargetActionOn),
+        "on_sl_action_on": vals(e.OnSLActionOn),
         "predefined_strategies": vals(e.PredefinedStrategy),
         "relative_strikes": vals(e.RelativeStrike),
         "monitoring_types": vals(e.MonitoringType),
         "greek_value_types": vals(e.GreekValueType),
+        "greek_sides": vals(e.GreekSide),
+        "hedge_unsatisfied": ["StopPortfolio", "ContinueWithoutHedge"],
+        "tgt_pct_presets": ["25%", "30%", "50%", "65%", "75%", "80%", "100%"],
+        "sl_pct_presets": ["50%", "60%", "75%", "100%", "125%", "150%", "200%"],
+        "wt_presets": ["", "-0.5%", "-1%", "-1.5%", "-2%", "1", "2", "5"],
+        "hedge_distance_presets": [5, 10, 15, 20, 25, 30, 40, 50],
+        "hedge_premium_presets": [1, 2, 3, 5, 8, 10, 15, 20],
     }
 
 

@@ -56,7 +56,7 @@ const defaultConfig = () => ({
   leg_sl_at_broker: false,
   tgt_sl_on_per_lot: true,
   premium_greek_legs: false,
-  product: "MIS",
+  product: "NRML",
   strategy_tag: "DEFAULT",
   on_leg_fail: "ExitPlacedLegs",
   legs_execution: "Parallel",
@@ -410,7 +410,16 @@ export default function App() {
     next.dynamic_hedge = {
       ...next.dynamic_hedge,
       ...(d.dynamic_hedge_enabled != null ? { enabled: d.dynamic_hedge_enabled } : {}),
+      ...(d.hedge_min_distance != null ? { min_hedge_distance: d.hedge_min_distance } : {}),
+      ...(d.hedge_max_distance != null ? { max_hedge_distance: d.hedge_max_distance } : {}),
+      ...(d.hedge_max_premium != null ? { max_premium: d.hedge_max_premium } : {}),
+      ...(d.hedge_unsatisfied_action != null
+        ? { unsatisfied_action: d.hedge_unsatisfied_action }
+        : {}),
     };
+    if (d.execute_legs_delay_seconds != null) {
+      next.other = { ...next.other, execute_legs_delay_seconds: d.execute_legs_delay_seconds };
+    }
     const otherPatch = {};
     for (const k of [
       "reexecute_count",
@@ -438,6 +447,10 @@ export default function App() {
       sl_value: d.sl_value != null ? d.sl_value : leg.sl_value,
       on_target: d.on_target != null ? d.on_target : leg.on_target,
       on_sl: d.on_sl != null ? d.on_sl : leg.on_sl,
+      wait_and_trade:
+        d.leg_wait_and_trade != null && !leg.hedge_required
+          ? d.leg_wait_and_trade || null
+          : leg.wait_and_trade,
     }));
     return next;
   };
@@ -1597,6 +1610,7 @@ export default function App() {
           act={act}
           api={api}
           refresh={refreshTags}
+          enums={enums}
         />
       )}
 
