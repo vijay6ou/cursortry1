@@ -6,6 +6,8 @@ export default defineConfig({
   server: {
     host: "0.0.0.0",
     port: 5173,
+    // Allow Cursor cloud VM preview hosts (*.cursorvm.com)
+    allowedHosts: true,
     proxy: {
       "/api": "http://127.0.0.1:8000",
       "/health": "http://127.0.0.1:8000",
