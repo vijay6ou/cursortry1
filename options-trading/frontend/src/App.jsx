@@ -185,6 +185,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
   const [partValue, setPartValue] = useState("1");
+  const [broker, setBroker] = useState(null);
+  const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 
   const selected = useMemo(
     () => portfolios.find((p) => p.config.id === selectedId) || null,
@@ -207,16 +209,18 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [p, o, pos, t] = await Promise.all([
+      const [p, o, pos, t, b] = await Promise.all([
         api.portfolios(),
         api.orders(),
         api.positions(),
         api.tags(),
+        api.brokerStatus(),
       ]);
       setPortfolios(p);
       setOrders(o);
       setPositions(pos);
       setTags(t);
+      setBroker(b);
     } catch (e) {
       /* ignore transient */
     }
@@ -379,12 +383,40 @@ export default function App() {
         </div>
         <div className="top-actions">
           <span className="pill">
-            Mode <strong>SIMULATOR</strong>
+            Mode{" "}
+            <strong className={broker?.is_live ? "pnl-neg" : ""}>
+              {broker?.trading_mode || "…"}
+            </strong>
           </span>
+          {broker?.is_live && (
+            <span className="pill">
+              Jainam{" "}
+              <strong>
+                {broker?.jainam?.interactive_logged_in ? "LOGGED IN" : "NOT LOGGED IN"}
+              </strong>
+            </span>
+          )}
           <span className="pill">
             Net PnL{" "}
             <strong className={pnlClass(totalPnl)}>{fmt(totalPnl)}</strong>
           </span>
+          <button
+            className="btn btn-warn"
+            onClick={() =>
+              act(async () => {
+                await api.setMode("LIVE", LIVE_PHRASE);
+                await api.brokerLogin();
+              }, "LIVE mode + Jainam login")
+            }
+          >
+            Go LIVE + Login
+          </button>
+          <button
+            className="btn"
+            onClick={() => act(() => api.setMode("SIM"), "Back to Simulator")}
+          >
+            Use Simulator
+          </button>
           <button
             className="btn"
             onClick={() =>
@@ -397,7 +429,7 @@ export default function App() {
             {simPaused ? "Resume Feed" : "Pause Feed"}
           </button>
           <button
-            className="btn btn-warn"
+            className="btn btn-danger"
             onClick={() => act(() => api.userSqOff("SIMULATOR"), "User square-off done")}
           >
             User SqOff
@@ -1276,10 +1308,16 @@ export default function App() {
                         className="btn btn-primary"
                         disabled={busy}
                         onClick={() =>
-                          act(() => api.execute(selectedId), "Portfolio executed")
+                          act(async () => {
+                            if (broker?.is_live) {
+                              await api.executeLive(selectedId, LIVE_PHRASE);
+                            } else {
+                              await api.execute(selectedId);
+                            }
+                          }, broker?.is_live ? "LIVE order sent" : "Portfolio executed")
                         }
                       >
-                        Execute
+                        {broker?.is_live ? "Execute LIVE" : "Execute"}
                       </button>
                       <button
                         className="btn"

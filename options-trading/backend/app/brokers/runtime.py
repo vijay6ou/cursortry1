@@ -1,0 +1,83 @@
+"""Broker / market-data factory — SIM vs LIVE Jainam."""
+
+from __future__ import annotations
+
+import logging
+
+from app.brokers import simulator as sim_mod
+from app.brokers.jainam_xts import jainam_broker, jainam_client
+from app.core.settings import get_settings, reload_settings
+from app.market import feed as sim_feed_mod
+from app.market.live_feed import live_market
+
+logger = logging.getLogger("options.runtime")
+
+
+class Runtime:
+    def __init__(self) -> None:
+        self.mode = get_settings().trading_mode.upper()
+        self.broker = sim_mod.broker
+        self.market = sim_feed_mod.market_data
+
+    def refresh(self) -> None:
+        settings = reload_settings()
+        self.mode = settings.trading_mode.upper()
+        if self.mode == "LIVE":
+            self.broker = jainam_broker
+            self.market = live_market
+            logger.warning("TRADING_MODE=LIVE — real orders / real money via Jainam")
+        else:
+            self.broker = sim_mod.broker
+            self.market = sim_feed_mod.market_data
+            logger.info("TRADING_MODE=SIM — paper trading")
+
+    def ensure_started(self) -> None:
+        self.refresh()
+        if self.mode == "LIVE":
+            # stop sim if running
+            try:
+                sim_feed_mod.market_data.stop()
+            except Exception:
+                pass
+            live_market.start()
+        else:
+            try:
+                live_market.stop()
+            except Exception:
+                pass
+            sim_feed_mod.market_data.start()
+
+
+runtime = Runtime()
+
+
+def active_broker():
+    runtime.refresh()
+    return runtime.broker
+
+
+def active_market():
+    runtime.refresh()
+    return runtime.market
+
+
+def broker_status() -> dict:
+    settings = get_settings()
+    status = {
+        "trading_mode": settings.trading_mode,
+        "is_live": settings.is_live,
+        "warning": (
+            "LIVE mode sends REAL orders with REAL money"
+            if settings.is_live
+            else "Simulator mode — no real orders"
+        ),
+    }
+    if settings.is_live:
+        status["jainam"] = jainam_client.status()
+    else:
+        status["jainam"] = {
+            "broker": "SIMULATOR",
+            "interactive_logged_in": True,
+            "market_logged_in": True,
+        }
+    return status

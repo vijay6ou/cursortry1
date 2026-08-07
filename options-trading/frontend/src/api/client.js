@@ -75,4 +75,19 @@ export const api = {
   positions: (pid) =>
     req(`/api/positions${pid ? `?portfolio_id=${pid}` : ""}`),
   enums: () => req("/api/meta/enums"),
+  brokerStatus: () => req("/api/broker/status"),
+  setMode: (mode, confirm) =>
+    req("/api/broker/mode", {
+      method: "POST",
+      body: JSON.stringify({ mode, confirm }),
+    }),
+  brokerLogin: () => req("/api/broker/login", { method: "POST" }),
+  brokerLogout: () => req("/api/broker/logout", { method: "POST" }),
+  brokerBalance: () => req("/api/broker/balance"),
+  refreshMaster: () => req("/api/broker/refresh-master", { method: "POST" }),
+  executeLive: (id, confirm) =>
+    req(`/api/portfolios/${id}/execute-live`, {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
+    }),
 };

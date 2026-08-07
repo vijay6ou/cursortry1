@@ -8,11 +8,11 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from app.brokers.simulator import broker
+from app.runtime_access import broker, market_data
 from app.core.enums import Exchange, PredefinedStrategy
+from app.core.settings import get_settings, reload_settings
 from app.engine.portfolio_engine import engine
 from app.engine.strategies import STRATEGY_DESCRIPTIONS, build_strategy_legs
-from app.market.feed import market_data
 from app.market.instruments import UNDERLYINGS, instrument_master
 from app.models.schemas import (
     ApiResponse,
@@ -23,6 +23,100 @@ from app.models.schemas import (
 )
 
 router = APIRouter()
+
+
+# --------------------------------------------------------------------------- broker / mode
+@router.get("/broker/status")
+def broker_status():
+    from app.brokers.runtime import broker_status as status_fn
+
+    return status_fn()
+
+
+class ModeRequest(BaseModel):
+    mode: str  # SIM | LIVE
+    confirm: Optional[str] = None
+
+
+@router.post("/broker/mode")
+def set_trading_mode(req: ModeRequest):
+    import os
+
+    mode = req.mode.upper().strip()
+    if mode not in ("SIM", "LIVE"):
+        raise HTTPException(400, "mode must be SIM or LIVE")
+    settings = get_settings()
+    if mode == "LIVE" and req.confirm != settings.live_confirm_phrase:
+        raise HTTPException(
+            400,
+            f"LIVE mode requires confirm='{settings.live_confirm_phrase}' — real money orders",
+        )
+    os.environ["TRADING_MODE"] = mode
+    # persist into process .env memory
+    reload_settings()
+    from app.brokers.runtime import runtime
+
+    runtime.ensure_started()
+    return {"ok": True, "trading_mode": mode, **broker_status()}
+
+
+@router.post("/broker/login")
+def broker_login():
+    settings = get_settings()
+    if not settings.is_live:
+        raise HTTPException(400, "Switch to LIVE mode before broker login")
+    if not settings.interactive_ready() or not settings.market_ready():
+        raise HTTPException(
+            400,
+            "Set JAINAM_INTERACTIVE_* and JAINAM_MARKET_* keys in environment / .env",
+        )
+    from app.brokers.jainam_xts import JainamAPIError, jainam_client
+    from app.market.live_instruments import live_instruments
+
+    try:
+        result = jainam_client.login_all()
+        try:
+            count = live_instruments.load(force=True)
+            result["instruments_loaded"] = count
+        except Exception as exc:
+            result["instruments_loaded"] = 0
+            result["instruments_error"] = str(exc)
+        return {"ok": True, "data": result, "status": jainam_client.status()}
+    except JainamAPIError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/broker/logout")
+def broker_logout():
+    from app.brokers.jainam_xts import jainam_client
+
+    jainam_client.logout()
+    return {"ok": True, "status": jainam_client.status()}
+
+
+@router.get("/broker/balance")
+def broker_balance():
+    settings = get_settings()
+    if not settings.is_live:
+        return {"mode": "SIM", "balance": None}
+    from app.brokers.jainam_xts import JainamAPIError, jainam_client
+
+    try:
+        return {"mode": "LIVE", "balance": jainam_client.get_balance()}
+    except JainamAPIError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/broker/refresh-master")
+def refresh_master():
+    from app.brokers.jainam_xts import JainamAPIError
+    from app.market.live_instruments import live_instruments
+
+    try:
+        n = live_instruments.load(force=True)
+        return {"ok": True, "count": n}
+    except JainamAPIError as e:
+        raise HTTPException(400, str(e))
 
 
 # --------------------------------------------------------------------------- market
@@ -246,13 +340,33 @@ def disable_portfolio(pid: str):
 
 
 @router.post("/portfolios/{pid}/execute")
-def execute_portfolio(pid: str):
+def execute_portfolio(pid: str, confirm: Optional[str] = None):
+    settings = get_settings()
+    if settings.is_live:
+        if confirm != settings.live_confirm_phrase:
+            raise HTTPException(
+                400,
+                f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
+            )
+        from app.brokers.jainam_xts import jainam_client
+
+        if not jainam_client.interactive_logged_in:
+            raise HTTPException(400, "Login to Jainam first (POST /api/broker/login)")
     try:
         return engine.execute(pid, manual=True).model_dump(mode="json")
     except KeyError:
         raise HTTPException(404, "Not found")
     except Exception as e:
         raise HTTPException(400, str(e))
+
+
+class ExecuteBody(BaseModel):
+    confirm: Optional[str] = None
+
+
+@router.post("/portfolios/{pid}/execute-live")
+def execute_portfolio_live(pid: str, body: ExecuteBody):
+    return execute_portfolio(pid, confirm=body.confirm)
 
 
 @router.post("/portfolios/{pid}/squareoff")

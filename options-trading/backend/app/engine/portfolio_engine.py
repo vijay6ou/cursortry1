@@ -9,7 +9,7 @@ import time
 from datetime import date, datetime, time as dtime
 from typing import Optional
 
-from app.brokers.simulator import broker
+from app.runtime_access import broker, market_data
 from app.core.enums import (
     DayOfWeek,
     GreekSide,
@@ -38,7 +38,6 @@ from app.engine.utils import (
     wait_and_trade_price,
     within_time,
 )
-from app.market.feed import market_data
 from app.market.greeks import atm_strike, bs_greeks, round_to_strike
 from app.market.instruments import instrument_master, trading_symbol
 from app.models.schemas import (
@@ -103,13 +102,20 @@ class PortfolioEngine:
         if self._running:
             return
         self._running = True
-        market_data.start()
+        from app.brokers.runtime import runtime
+
+        runtime.ensure_started()
         self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="engine")
         self._thread.start()
 
     def stop(self) -> None:
         self._running = False
-        market_data.stop()
+        from app.brokers.runtime import runtime
+
+        try:
+            runtime.market.stop()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ CRUD
     def create_portfolio(self, config: PortfolioConfig) -> PortfolioRuntime:
@@ -772,18 +778,21 @@ class PortfolioEngine:
         if leg.config.option_type == OptionType.FUT:
             leg.trading_symbol = trading_symbol(cfg.symbol, exp, None, OptionType.FUT)
             leg.resolved_strike = None
-            return
-
-        # Greek / premium based
-        if cfg.premium_greek_legs and leg.config.greek_selector.enabled:
+        elif cfg.premium_greek_legs and leg.config.greek_selector.enabled:
             strike = self._select_greek_strike(rt, leg, underlying)
             if strike is None:
                 leg.notes.append("Greek/Premium strike selection failed")
                 leg.status = LegStatus.REJECTED
                 return
             leg.resolved_strike = strike
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
         elif leg.config.strike is not None and cfg.strike_selection.value != "Relative":
             leg.resolved_strike = leg.config.strike
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
         else:
             rel = leg.config.relative_strike or RelativeStrike.ATM
             if cfg.implied_future:
@@ -795,10 +804,51 @@ class PortfolioEngine:
                 leg.config.option_type,
                 cfg.strike_step,
             )
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
 
-        leg.trading_symbol = trading_symbol(
-            cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
-        )
+        # LIVE: map to Jainam exchangeInstrumentID + real trading symbol
+        self._bind_live_instrument(rt, leg, exp)
+
+    def _bind_live_instrument(self, rt: PortfolioRuntime, leg: LegRuntime, exp: date) -> None:
+        from app.core.settings import get_settings
+
+        if not get_settings().is_live:
+            return
+        try:
+            from app.brokers.jainam_xts import jainam_broker
+            from app.market.live_feed import live_market
+            from app.market.live_instruments import live_instruments
+
+            if not live_instruments.loaded:
+                live_instruments.load()
+            inst = live_instruments.resolve(
+                rt.config.symbol,
+                exp,
+                leg.resolved_strike,
+                leg.config.option_type,
+            )
+            if not inst:
+                leg.notes.append("Live instrument not found in Jainam master")
+                return
+            leg.trading_symbol = inst.trading_symbol
+            leg.symbol_token = str(inst.exchange_instrument_id)
+            if inst.strike is not None:
+                leg.resolved_strike = inst.strike
+            jainam_broker.register_instrument(inst.trading_symbol, inst.exchange_instrument_id)
+            live_market.watch_instruments(
+                [
+                    {
+                        "exchangeSegment": inst.exchange_segment,
+                        "exchangeInstrumentID": inst.exchange_instrument_id,
+                        "tradingSymbol": inst.trading_symbol,
+                    }
+                ]
+            )
+            leg.notes.append(f"Bound live IID={inst.exchange_instrument_id}")
+        except Exception as exc:
+            leg.notes.append(f"Live bind failed: {exc}")
 
     def _implied_atm(self, cfg: PortfolioConfig, spot: float) -> float:
         step = instrument_master.strike_step(cfg.symbol, cfg.strike_step)
