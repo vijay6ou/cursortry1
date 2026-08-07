@@ -7,10 +7,10 @@ Supports **Jainam Symphony XTS (SMPC)** live trading and a local **Simulator**.
 
 | Purpose | URL |
 |--------|-----|
-| Base | `https://smpc.jainam.in:14543` |
-| HostLookup | `https://smpc.jainam.in:14543/hostlookup` |
-| Market Data | `https://smpc.jainam.in:14543/apibinarymarketdata` |
-| Interactive | `https://smpc.jainam.in:14543/interactive/...` |
+| Interactive | `https://smpd.jainam.in:3643/interactive` |
+| Market Data | `https://smpd.jainam.in:3643/apibinarymarketdata` |
+
+(Verified Jainam XTS Broker API Reference — SMPD, not SMPC.)
 
 ## Configure LIVE keys
 

@@ -19,12 +19,13 @@ class Settings(BaseSettings):
     # SIM | LIVE — LIVE places real orders with real money
     trading_mode: Literal["SIM", "LIVE"] = Field(default="SIM", alias="TRADING_MODE")
 
-    # Jainam Symphony XTS (C-server)
+    # Jainam Symphony XTS — verified SMPD root (see Broker API Reference)
     jainam_base_url: str = Field(
-        default="https://smpc.jainam.in:14543", alias="JAINAM_BASE_URL"
+        default="https://smpd.jainam.in:3643", alias="JAINAM_BASE_URL"
     )
+    # HostLookup is unused on SMPD (login is direct); kept optional for other gateways
     jainam_hostlookup_url: str = Field(
-        default="https://smpc.jainam.in:14543/hostlookup",
+        default="",
         alias="JAINAM_HOSTLOOKUP_URL",
     )
     jainam_market_prefix: str = Field(
@@ -35,6 +36,9 @@ class Settings(BaseSettings):
     )
     jainam_hostlookup_version: str = Field(
         default="interactive_1.0.1", alias="JAINAM_HOSTLOOKUP_VERSION"
+    )
+    jainam_skip_hostlookup: bool = Field(
+        default=True, alias="JAINAM_SKIP_HOSTLOOKUP"
     )
 
     jainam_interactive_app_key: Optional[str] = Field(
@@ -49,16 +53,16 @@ class Settings(BaseSettings):
     jainam_market_secret_key: Optional[str] = Field(
         default=None, alias="JAINAM_MARKET_SECRET_KEY"
     )
-    # Dealer accounts need client ID; investor can leave blank
+    # Dealer trading client code (e.g. TB2433). Investor can leave blank.
     jainam_client_id: Optional[str] = Field(default=None, alias="JAINAM_CLIENT_ID")
-    jainam_source: str = Field(default="WEBAPI", alias="JAINAM_SOURCE")
+    jainam_source: str = Field(default="WebAPI", alias="JAINAM_SOURCE")
     jainam_api_order_source: str = Field(
-        default="ApexFO", alias="JAINAM_API_ORDER_SOURCE"
+        default="WebAPI", alias="JAINAM_API_ORDER_SOURCE"
     )
     jainam_disable_ssl_verify: bool = Field(
         default=True, alias="JAINAM_DISABLE_SSL_VERIFY"
     )
-    jainam_timeout_seconds: float = Field(default=15.0, alias="JAINAM_TIMEOUT_SECONDS")
+    jainam_timeout_seconds: float = Field(default=30.0, alias="JAINAM_TIMEOUT_SECONDS")
 
     # Safety: require explicit confirmation string before LIVE execute
     live_confirm_phrase: str = Field(

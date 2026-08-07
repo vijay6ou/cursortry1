@@ -29,10 +29,22 @@ EXCHANGE_SEGMENT = {
     Exchange.BSEFO: "BSEFO",
 }
 
+# SMPD expects title-case order types (Broker API Reference)
 ORDER_TYPE_MAP = {
-    OrderType.MARKET: "MARKET",
-    OrderType.LIMIT: "LIMIT",
-    OrderType.SL_LIMIT: "STOPLIMIT",
+    OrderType.MARKET: "Market",
+    OrderType.LIMIT: "Limit",
+    OrderType.SL_LIMIT: "StopLimit",
+}
+
+# Numeric exchangeSegment for market-data instrument APIs
+SEGMENT_CODE = {
+    "NSECM": 1,
+    "NSEFO": 2,
+    "NSECD": 3,
+    "BSECM": 11,
+    "BSEFO": 12,
+    Exchange.NSEFO: 2,
+    Exchange.BSEFO: 12,
 }
 
 
@@ -53,6 +65,7 @@ class JainamXTSClient:
         self.interactive_token: Optional[str] = None
         self.market_token: Optional[str] = None
         self.user_id: Optional[str] = None
+        self.dealer_pro_id: Optional[str] = None
         self.is_investor_client: bool = True
         self.client_codes: list[str] = []
         self.interactive_logged_in: bool = False
@@ -150,7 +163,12 @@ class JainamXTSClient:
             raise JainamAPIError(
                 "Missing JAINAM_INTERACTIVE_APP_KEY / JAINAM_INTERACTIVE_SECRET_KEY"
             )
-        if not self.unique_key:
+        # SMPD does not require HostLookup; optional for other gateways
+        if (
+            not self.settings.jainam_skip_hostlookup
+            and self.settings.jainam_hostlookup_url
+            and not self.unique_key
+        ):
             try:
                 self.hostlookup()
             except Exception as exc:
@@ -168,6 +186,7 @@ class JainamXTSClient:
         result = payload.get("result") or {}
         self.interactive_token = result.get("token")
         self.user_id = result.get("userID")
+        self.dealer_pro_id = result.get("dealerProId") or None
         self.is_investor_client = bool(result.get("isInvestorClient", True))
         codes = result.get("clientCodes") or []
         if isinstance(codes, list):
@@ -175,9 +194,10 @@ class JainamXTSClient:
         self.interactive_logged_in = bool(self.interactive_token)
         self.last_error = None
         logger.info(
-            "Interactive login OK user=%s investor=%s",
+            "Interactive login OK user=%s investor=%s client=%s",
             self.user_id,
             self.is_investor_client,
+            self._client_id_for_orders(),
         )
         return result
 
@@ -242,22 +262,33 @@ class JainamXTSClient:
             self.interactive_logged_in = False
             self.market_logged_in = False
 
+    def _client_id_for_orders(self) -> Optional[str]:
+        """Trading client code: env override → clientCodes[0] → dealerProId → userID."""
+        if self.settings.jainam_client_id:
+            return self.settings.jainam_client_id
+        if self.is_investor_client:
+            return None
+        if self.client_codes:
+            return self.client_codes[0]
+        if self.dealer_pro_id:
+            return str(self.dealer_pro_id)
+        return self.user_id
+
     def _client_params(self) -> dict:
+        """Params for dealer order/position books."""
         params: dict[str, str] = {}
         if not self.is_investor_client:
-            cid = self.settings.jainam_client_id or (
-                self.client_codes[0] if self.client_codes else None
-            )
+            cid = self._client_id_for_orders()
             if cid:
                 params["clientID"] = cid
         return params
 
-    def _client_id_for_orders(self) -> Optional[str]:
-        if self.is_investor_client:
-            return None
-        return self.settings.jainam_client_id or (
-            self.client_codes[0] if self.client_codes else None
-        )
+    def _balance_params(self) -> dict:
+        """Balance must use login userID (not trading client code) for dealers."""
+        params: dict[str, str] = {}
+        if self.user_id:
+            params["clientID"] = self.user_id
+        return params
 
     def status(self) -> dict:
         return {
@@ -297,24 +328,100 @@ class JainamXTSClient:
     def get_quotes(
         self,
         instruments: list[dict],
-        xts_message_code: int = 1502,
+        xts_message_code: int = 1512,
         publish_format: str = "JSON",
     ) -> dict:
+        """Snapshot quotes. Hard cap 50 instruments — caller should chunk."""
         if not self.market_token:
             self.market_login()
-        payload = self._request(
-            "POST",
-            f"{self.market_root_prefix}/instruments/quotes",
-            token=self.market_token,
-            data=json.dumps(
+        # Normalize segment to int codes expected by binary market data
+        norm: list[dict] = []
+        for inst in instruments:
+            seg = inst.get("exchangeSegment")
+            if isinstance(seg, str) and not seg.isdigit():
+                seg = SEGMENT_CODE.get(seg, seg)
+            elif isinstance(seg, str) and seg.isdigit():
+                seg = int(seg)
+            norm.append(
                 {
-                    "instruments": instruments,
-                    "xtsMessageCode": xts_message_code,
-                    "publishFormat": publish_format,
+                    "exchangeSegment": seg,
+                    "exchangeInstrumentID": int(inst["exchangeInstrumentID"]),
                 }
-            ),
+            )
+        out: dict = {"listQuotes": [], "quotesList": []}
+        for i in range(0, max(len(norm), 1), 50):
+            chunk = norm[i : i + 50]
+            if not chunk:
+                break
+            payload = self._request(
+                "POST",
+                f"{self.market_root_prefix}/instruments/quotes",
+                token=self.market_token,
+                data=json.dumps(
+                    {
+                        "instruments": chunk,
+                        "xtsMessageCode": xts_message_code,
+                        "publishFormat": publish_format,
+                    }
+                ),
+            )
+            result = payload.get("result") or {}
+            if isinstance(result, dict):
+                out["listQuotes"].extend(result.get("listQuotes") or [])
+                out["quotesList"].extend(result.get("quotesList") or [])
+                out.setdefault("mdp", result.get("mdp"))
+            else:
+                return result
+        return out
+
+    def get_expiries(
+        self, symbol: str, exchange_segment: str | int = "NSEFO", series: str = "OPTIDX"
+    ) -> list:
+        if not self.market_token:
+            self.market_login()
+        seg = SEGMENT_CODE.get(exchange_segment, exchange_segment)
+        payload = self._request(
+            "GET",
+            f"{self.market_root_prefix}/instruments/instrument/expiryDate",
+            token=self.market_token,
+            params={
+                "exchangeSegment": str(seg),
+                "series": series,
+                "symbol": symbol,
+            },
         )
-        return payload.get("result") or {}
+        result = payload.get("result") or []
+        return result if isinstance(result, list) else []
+
+    def resolve_option(
+        self,
+        *,
+        symbol: str,
+        expiry_date: str,
+        option_type: str,
+        strike_price: float | int,
+        exchange_segment: str | int = "NSEFO",
+        series: str = "OPTIDX",
+    ) -> list[dict]:
+        """Resolve CE/PE contract → exchangeInstrumentID + lot. expiryDate e.g. 11Aug2026."""
+        if not self.market_token:
+            self.market_login()
+        seg = SEGMENT_CODE.get(exchange_segment, exchange_segment)
+        payload = self._request(
+            "GET",
+            f"{self.market_root_prefix}/instruments/instrument/optionSymbol",
+            token=self.market_token,
+            params={
+                "exchangeSegment": str(seg),
+                "series": series,
+                "symbol": symbol,
+                "expiryDate": expiry_date,
+                "optionType": option_type,
+                "strikePrice": int(strike_price),
+            },
+        )
+        result = payload.get("result") or []
+        return result if isinstance(result, list) else [result]
 
     def search_instruments(self, search_string: str) -> list:
         if not self.market_token:
@@ -417,9 +524,15 @@ class JainamXTSClient:
     def get_order_book(self) -> list[dict]:
         if not self.interactive_token:
             self.interactive_login()
+        # Dealer accounts use dealer-scoped book (single-login), not whole desk
+        path = (
+            "/interactive/orders"
+            if self.is_investor_client
+            else "/interactive/orders/dealerorderbook"
+        )
         payload = self._request(
             "GET",
-            "/interactive/orders",
+            path,
             token=self.interactive_token,
             params=self._client_params(),
         )
@@ -439,13 +552,18 @@ class JainamXTSClient:
         result = payload.get("result") or []
         return result if isinstance(result, list) else []
 
-    def get_positions(self, day_or_net: str = "DayWise") -> dict:
+    def get_positions(self, day_or_net: str = "NetWise") -> dict:
         if not self.interactive_token:
             self.interactive_login()
         params = {"dayOrNet": day_or_net, **self._client_params()}
+        path = (
+            "/interactive/portfolio/positions"
+            if self.is_investor_client
+            else "/interactive/portfolio/dealerpositions"
+        )
         payload = self._request(
             "GET",
-            "/interactive/portfolio/positions",
+            path,
             token=self.interactive_token,
             params=params,
         )
@@ -458,7 +576,7 @@ class JainamXTSClient:
             "GET",
             "/interactive/user/balance",
             token=self.interactive_token,
-            params=self._client_params(),
+            params=self._balance_params(),
         )
         return payload.get("result") or {}
 
@@ -495,7 +613,7 @@ class JainamBroker:
                     exchange_segment=EXCHANGE_SEGMENT.get(order.exchange, order.exchange.value),
                     exchange_instrument_id=iid,
                     product_type=order.product.value,
-                    order_type=ORDER_TYPE_MAP.get(order.order_type, "MARKET"),
+                    order_type=ORDER_TYPE_MAP.get(order.order_type, "Market"),
                     order_side=order.transaction.value,
                     quantity=order.qty,
                     limit_price=order.price or 0,
