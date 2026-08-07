@@ -85,6 +85,13 @@ export const api = {
   brokerLogout: () => req("/api/broker/logout", { method: "POST" }),
   brokerBalance: () => req("/api/broker/balance"),
   refreshMaster: () => req("/api/broker/refresh-master", { method: "POST" }),
+  brokerPing: (repair = true) =>
+    req(`/api/broker/ping?repair=${repair ? "true" : "false"}`),
+  positionAction: (body) =>
+    req("/api/positions/action", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   executeLive: (id, confirm) =>
     req(`/api/portfolios/${id}/execute-live`, {
       method: "POST",

@@ -224,9 +224,15 @@ class PortfolioEngine:
                 rt.messages.append("Premium gap condition not met — monitoring")
                 return rt
 
-            # Combined wait & trade
+            # Combined wait & trade — do not place until combined premium crosses WT level
             if rt.config.extra.combined_wait_and_trade and not rt.config.range_breakout.enabled:
                 self._setup_combined_wt(rt)
+                if getattr(rt, "_combined_wt", None) is not None:
+                    rt.status = PortfolioStatus.MONITORING
+                    rt.messages.append(
+                        f"Combined W&T armed @ {rt._combined_wt} — waiting before entry"
+                    )
+                    return rt
 
             # Range breakout setup
             if rt.config.range_breakout.enabled:
@@ -409,6 +415,14 @@ class PortfolioEngine:
             rt.messages.append("End time reached without entry")
             return
 
+        # Combined Wait & Trade — exclusive gate while armed
+        if getattr(rt, "_combined_wt", None) is not None and cfg.extra.combined_wait_and_trade:
+            if self._combined_wt_ready(rt):
+                rt.messages.append(f"Combined W&T hit @ {rt._combined_wt}")
+                rt._combined_wt = None  # type: ignore
+                self._place_entry_legs(rt)
+            return
+
         if cfg.range_breakout.enabled and cfg.range_breakout.range_end_time:
             if t < cfg.range_breakout.range_end_time:
                 return
@@ -465,6 +479,20 @@ class PortfolioEngine:
             rt._prev_ul = rt.underlying_price  # type: ignore
             if prev is not None and self._crossed(prev, rt.underlying_price, level):
                 self._place_entry_legs(rt)
+
+    def _combined_wt_ready(self, rt: PortfolioRuntime) -> bool:
+        wt = getattr(rt, "_combined_wt", None)
+        if wt is None:
+            return True
+        self._refresh_values(rt)
+        cp = rt.value_per_lot if rt.config.tgt_sl_on_per_lot else rt.value_all_lots
+        if cp is None:
+            return False
+        prev = getattr(rt, "_prev_combined_cp", None)
+        rt._prev_combined_cp = cp  # type: ignore
+        if prev is None:
+            return False
+        return self._crossed(prev, cp, float(wt))
 
     # ------------------------------------------------------------------ entry
     def _place_entry_legs(self, rt: PortfolioRuntime) -> None:

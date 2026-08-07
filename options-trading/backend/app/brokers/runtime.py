@@ -149,16 +149,17 @@ def broker_status() -> dict:
     }
     if settings.is_live:
         jstatus = jainam_client.status()
+        feed = live_market.status()
         status["jainam"] = jstatus
-        status["live_feed"] = live_market.status()
-        if not jstatus.get("interactive_logged_in") or not jstatus.get("market_logged_in"):
-            status["warning"] = (
-                "LIVE mode but Jainam not fully logged in. Click Go LIVE + Login. "
-                "Market quotes stay empty until login succeeds."
-            )
-            status["login_required"] = True
-        elif live_market.last_error:
-            status["warning"] = f"LIVE connected but feed issue: {live_market.last_error}"
+        status["live_feed"] = feed
+        health = _derive_connection_health(jstatus, feed)
+        status["connection"] = health
+        status["connection_state"] = health["state"]
+        if health["state"] != "LIVE":
+            status["warning"] = health["detail"]
+            status["login_required"] = health["state"] in ("DISCONNECTED", "LOGIN_REQUIRED")
+        else:
+            status["login_required"] = False
     else:
         status["jainam"] = {
             "broker": "SIMULATOR",
@@ -166,5 +167,205 @@ def broker_status() -> dict:
             "market_logged_in": True,
         }
         status["login_required"] = False
-        status["live_feed"] = {"running": False}
+        status["live_feed"] = {"running": True}
+        status["connection"] = {
+            "state": "SIM",
+            "detail": "Simulator mode — synthetic feed",
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": True,
+            "last_tick_age_sec": 0,
+            "ping_ms": None,
+        }
+        status["connection_state"] = "SIM"
     return status
+
+
+def _derive_connection_health(jstatus: dict, feed: dict) -> dict:
+    """Truthful connection state — never report LIVE when tokens/feed are dead."""
+    from datetime import datetime
+
+    interactive = bool(jstatus.get("interactive_logged_in"))
+    market = bool(jstatus.get("market_logged_in"))
+    feed_running = bool(feed.get("running"))
+    last_err = feed.get("last_error") or jstatus.get("last_error")
+    last_poll = feed.get("last_poll_at")
+    age = None
+    if last_poll:
+        try:
+            age = (datetime.utcnow() - datetime.fromisoformat(last_poll)).total_seconds()
+        except Exception:
+            age = None
+
+    token_dead = bool(
+        last_err
+        and any(
+            s in str(last_err)
+            for s in ("Invalid Token", "Token/Authorization", "not found", "Unauthorized")
+        )
+    )
+
+    if not interactive or not market or token_dead:
+        # Clear stale flags so UI cannot keep saying "logged in"
+        if token_dead:
+            jainam_client.interactive_logged_in = False
+            jainam_client.market_logged_in = False
+        return {
+            "state": "LOGIN_REQUIRED" if not interactive or not market or token_dead else "DISCONNECTED",
+            "detail": (
+                f"Broker session dead ({last_err}). Click Go LIVE + Login."
+                if last_err
+                else "Not logged in to Jainam. Click Go LIVE + Login."
+            ),
+            "interactive_ok": False,
+            "market_ok": False,
+            "feed_ok": False,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    if not feed_running:
+        return {
+            "state": "DEGRADED",
+            "detail": "Logged in but live feed thread is stopped",
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": False,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    if age is None or age > 15:
+        return {
+            "state": "DEGRADED",
+            "detail": (
+                f"Feed stale — last tick {age:.0f}s ago"
+                if age is not None
+                else "Feed has not received a tick yet"
+            ),
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": False,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    if last_err:
+        return {
+            "state": "DEGRADED",
+            "detail": f"Feed warning: {last_err}",
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": True,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    return {
+        "state": "LIVE",
+        "detail": f"Live — tick {age:.1f}s ago, watching {feed.get('watching', 0)}",
+        "interactive_ok": True,
+        "market_ok": True,
+        "feed_ok": True,
+        "last_tick_age_sec": age,
+        "ping_ms": None,
+    }
+
+
+def broker_ping(*, auto_repair: bool = True) -> dict:
+    """Active broker heartbeat: hit interactive + market APIs and refresh connection state."""
+    import time
+
+    settings = get_settings()
+    started = time.perf_counter()
+    result: dict = {
+        "ok": False,
+        "mode": settings.trading_mode,
+        "ping_ms": None,
+        "interactive": {"ok": False},
+        "market": {"ok": False},
+        "feed": live_market.status() if settings.is_live else {"running": True},
+        "repaired": False,
+    }
+
+    if not settings.is_live:
+        result["ok"] = True
+        result["ping_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        result["connection"] = broker_status()["connection"]
+        result["connection_state"] = "SIM"
+        return result
+
+    # Interactive ping — dealer order book is cheap and proves trading session
+    try:
+        book = jainam_client.get_order_book()
+        result["interactive"] = {
+            "ok": True,
+            "orders": len(book) if isinstance(book, list) else 0,
+        }
+    except Exception as exc:
+        result["interactive"] = {"ok": False, "error": str(exc)}
+        jainam_client.interactive_logged_in = False
+        jainam_client.last_error = str(exc)
+
+    # Market ping — one index quote
+    try:
+        from app.market.live_feed import INDEX_INSTRUMENTS
+
+        seg, iid = INDEX_INSTRUMENTS.get("NIFTY", (1, 26000))
+        q = jainam_client.get_quotes(
+            [{"exchangeSegment": seg, "exchangeInstrumentID": iid}],
+            xts_message_code=1501,
+        )
+        ltp = None
+        rows = (q or {}).get("listQuotes") or []
+        if rows:
+            import json as _json
+
+            row = rows[0]
+            if isinstance(row, str):
+                row = _json.loads(row)
+            ltp = float(row.get("LastTradedPrice") or 0) or None
+        if ltp:
+            live_market.set_spot("NIFTY", ltp)
+        result["market"] = {"ok": True, "nifty_ltp": ltp}
+        # Ensure feed is running after a good market ping
+        if not live_market._running:
+            live_market.activate()
+            result["feed_restarted"] = True
+    except Exception as exc:
+        result["market"] = {"ok": False, "error": str(exc)}
+        jainam_client.market_logged_in = False
+        jainam_client.last_error = str(exc)
+        live_market.last_error = str(exc)
+
+    # Auto-repair once on token death
+    if auto_repair and (
+        not result["interactive"]["ok"] or not result["market"]["ok"]
+    ):
+        err = str(
+            result["interactive"].get("error")
+            or result["market"].get("error")
+            or ""
+        )
+        if any(s in err for s in ("Invalid Token", "Token/Authorization", "Unauthorized")):
+            try:
+                live_market.stop()
+                jainam_client.login_all()
+                activate_live_after_login()
+                result["repaired"] = True
+                # re-ping once without recursive repair
+                return broker_ping(auto_repair=False)
+            except Exception as exc:
+                result["repair_error"] = str(exc)
+
+    result["ping_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    result["ok"] = bool(result["interactive"]["ok"] and result["market"]["ok"])
+    status = broker_status()
+    conn = status.get("connection") or {}
+    if result["ok"] and conn.get("state") == "LIVE":
+        conn = {**conn, "ping_ms": result["ping_ms"]}
+    result["connection"] = conn
+    result["connection_state"] = conn.get("state")
+    result["live_feed"] = status.get("live_feed")
+    result["jainam"] = status.get("jainam")
+    return result

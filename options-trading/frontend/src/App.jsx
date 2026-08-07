@@ -176,6 +176,8 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [positions, setPositions] = useState([]);
   const [balance, setBalance] = useState(null);
+  const [conn, setConn] = useState(null);
+  const [posDraft, setPosDraft] = useState({}); // trading_symbol -> {value}
   const [tags, setTags] = useState([]);
   const [config, setConfig] = useState(defaultConfig);
   const [expiries, setExpiries] = useState([]);
@@ -262,6 +264,33 @@ export default function App() {
     const id = setInterval(refresh, 1200);
     return () => clearInterval(id);
   }, [refresh]);
+
+  // Real broker heartbeat — separate from book refresh
+  useEffect(() => {
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const p = await api.brokerPing(true);
+        if (!cancelled) setConn(p);
+      } catch (e) {
+        if (!cancelled)
+          setConn({
+            ok: false,
+            connection_state: broker?.is_live ? "DISCONNECTED" : "SIM",
+            connection: {
+              state: broker?.is_live ? "DISCONNECTED" : "SIM",
+              detail: e.message || "Ping failed",
+            },
+          });
+      }
+    };
+    tick();
+    const id = setInterval(tick, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [broker?.is_live]);
 
   useEffect(() => {
     const id = setInterval(async () => {
@@ -382,6 +411,39 @@ export default function App() {
   };
 
   const totalPnl = positions.reduce((s, p) => s + (p.pnl || 0), 0);
+  const connState = conn?.connection_state || conn?.connection?.state || (broker?.is_live ? "…" : "SIM");
+  const connDetail = conn?.connection?.detail || broker?.warning || "";
+  const connClass =
+    connState === "LIVE"
+      ? "conn-live"
+      : connState === "SIM"
+        ? "conn-sim"
+        : connState === "DEGRADED"
+          ? "conn-degraded"
+          : "conn-dead";
+
+  const runPosAction = async (p, action, valueOverride) => {
+    const value = valueOverride || posDraft[p.trading_symbol]?.value || (action === "squareoff" ? "100%" : "1");
+    await act(async () => {
+      const body = {
+        action,
+        trading_symbol: p.trading_symbol,
+        portfolio_id: p.portfolio_id,
+        leg_id: p.leg_id || null,
+        value,
+        exchange: p.exchange,
+        exchange_instrument_id: p.exchange_instrument_id,
+        transaction: p.transaction,
+        product: p.product,
+        option_type: p.option_type,
+        strike: p.strike,
+        expiry: p.expiry,
+      };
+      if (broker?.is_live) body.confirm = LIVE_PHRASE;
+      return api.positionAction(body);
+    }, `${action} ${p.trading_symbol}`);
+    await refresh();
+  };
 
   return (
     <div className="app">
@@ -390,7 +452,7 @@ export default function App() {
           <h1>
             Apex <em>FO</em>
           </h1>
-          <p>Multi-leg options execution for NSE FO &amp; BSE FO — simulator ready</p>
+          <p>Multi-leg options execution for NSE FO &amp; BSE FO</p>
         </div>
         <div className="top-actions">
           <span className="pill">
@@ -399,26 +461,16 @@ export default function App() {
               {broker?.trading_mode || "…"}
             </strong>
           </span>
-          {broker?.is_live && (
-            <span className="pill">
-              Jainam{" "}
-              <strong>
-                {broker?.jainam?.interactive_logged_in && broker?.jainam?.market_logged_in
-                  ? "CONNECTED"
-                  : "NOT LOGGED IN"}
-              </strong>
-            </span>
-          )}
-          {broker?.is_live && (
-            <span className="pill">
-              Feed{" "}
-              <strong>
-                {broker?.live_feed?.running
-                  ? `${broker.live_feed.watching || 0} sym`
-                  : "OFF"}
-              </strong>
-            </span>
-          )}
+          <span className={`pill conn-pill ${connClass}`} title={connDetail}>
+            Feed{" "}
+            <strong>
+              {connState}
+              {conn?.ping_ms != null ? ` · ${Math.round(conn.ping_ms)}ms` : ""}
+              {conn?.connection?.last_tick_age_sec != null
+                ? ` · ${Number(conn.connection.last_tick_age_sec).toFixed(0)}s`
+                : ""}
+            </strong>
+          </span>
           <span className="pill">
             Orders <strong>{orders.length}</strong>
           </span>
@@ -450,9 +502,11 @@ export default function App() {
                 const ex = await api.expiries(config.symbol || "NIFTY");
                 setExpiries(ex);
                 if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
+                const p = await api.brokerPing(true);
+                setConn(p);
                 await refresh();
                 return login;
-              }, "LIVE connected — books & feed active")
+              }, "LIVE login + feed armed")
             }
           >
             Go LIVE + Login
@@ -517,8 +571,10 @@ export default function App() {
       </div>
 
       {(msg || err) && <div className={`msg ${err ? "error" : ""}`}>{err || msg}</div>}
-      {broker?.warning && (
-        <div className={`msg ${broker.login_required ? "error" : ""}`}>{broker.warning}</div>
+      {(connDetail || broker?.warning) && connState !== "LIVE" && connState !== "SIM" && (
+        <div className={`msg ${connState === "DEGRADED" ? "" : "error"}`}>
+          {connDetail || broker?.warning}
+        </div>
       )}
 
       <nav className="tabs">
@@ -815,6 +871,101 @@ export default function App() {
                             ))}
                           </select>
                         </Field>
+                        {(leg.on_target === "SqOff_Leg" || leg.on_target === "Execute_Leg") && (
+                          <Field label="On Target → Leg #">
+                            <select
+                              value={leg.on_target_leg_id ?? ""}
+                              onChange={(e) =>
+                                updateLeg(
+                                  idx,
+                                  "on_target_leg_id",
+                                  e.target.value === "" ? null : Number(e.target.value)
+                                )
+                              }
+                            >
+                              <option value="">Select leg</option>
+                              {config.legs
+                                .filter((l) => l.id !== leg.id)
+                                .map((l) => (
+                                  <option key={l.id} value={l.id}>
+                                    #{l.id} {l.transaction} {l.option_type}{" "}
+                                    {l.idle ? "(idle)" : ""}
+                                  </option>
+                                ))}
+                            </select>
+                          </Field>
+                        )}
+                        {(leg.on_sl === "SqOff_Leg" || leg.on_sl === "Execute_Leg") && (
+                          <Field label="On SL → Leg #">
+                            <select
+                              value={leg.on_sl_leg_id ?? ""}
+                              onChange={(e) =>
+                                updateLeg(
+                                  idx,
+                                  "on_sl_leg_id",
+                                  e.target.value === "" ? null : Number(e.target.value)
+                                )
+                              }
+                            >
+                              <option value="">Select leg</option>
+                              {config.legs
+                                .filter((l) => l.id !== leg.id)
+                                .map((l) => (
+                                  <option key={l.id} value={l.id}>
+                                    #{l.id} {l.transaction} {l.option_type}{" "}
+                                    {l.idle ? "(idle)" : ""}
+                                  </option>
+                                ))}
+                            </select>
+                          </Field>
+                        )}
+                        {(leg.on_target === "SqOff_Other_Portfolio" ||
+                          leg.on_target === "Execute_Other_Portfolio") && (
+                          <Field label="On Target → Portfolio Name">
+                            <input
+                              placeholder="exact portfolio name"
+                              value={leg.target_portfolio_name || ""}
+                              onChange={(e) =>
+                                updateLeg(idx, "target_portfolio_name", e.target.value || null)
+                              }
+                            />
+                          </Field>
+                        )}
+                        {(leg.on_sl === "SqOff_Other_Portfolio" ||
+                          leg.on_sl === "Execute_Other_Portfolio") && (
+                          <Field label="On SL → Portfolio Name">
+                            <input
+                              placeholder="exact portfolio name"
+                              value={leg.sl_portfolio_name || ""}
+                              onChange={(e) =>
+                                updateLeg(idx, "sl_portfolio_name", e.target.value || null)
+                              }
+                            />
+                          </Field>
+                        )}
+                        {(leg.on_target === "ReEntry" ||
+                          leg.on_target === "ReExecuteLeg" ||
+                          leg.on_sl === "ReEntry" ||
+                          leg.on_sl === "ReExecuteLeg") && (
+                          <Field label="Max ReEntry / ReExec Count">
+                            <input
+                              type="number"
+                              min={1}
+                              placeholder="e.g. 3"
+                              value={leg.target_portfolio_name || ""}
+                              onChange={(e) =>
+                                updateLeg(idx, "target_portfolio_name", e.target.value || null)
+                              }
+                            />
+                          </Field>
+                        )}
+                        <Field label="Leg Start Time (idle delay)">
+                          <input
+                            placeholder="HH:MM:SS"
+                            value={leg.start_time || ""}
+                            onChange={(e) => updateLeg(idx, "start_time", e.target.value || null)}
+                          />
+                        </Field>
                         <Field label="SL Wait (sec)">
                           <input
                             type="number"
@@ -828,12 +979,31 @@ export default function App() {
                             }
                           />
                         </Field>
-                        <Field label="Max ReExec / ReEntry #">
+                        <Field label="Profit Lock — If Reaches">
                           <input
-                            placeholder="count in portfolio name"
-                            value={leg.target_portfolio_name || ""}
+                            type="number"
+                            placeholder="points"
+                            value={leg.profit_lock?.if_profit_reaches ?? ""}
                             onChange={(e) =>
-                              updateLeg(idx, "target_portfolio_name", e.target.value || null)
+                              updateLeg(idx, "profit_lock", {
+                                ...(leg.profit_lock || {}),
+                                if_profit_reaches:
+                                  e.target.value === "" ? null : Number(e.target.value),
+                              })
+                            }
+                          />
+                        </Field>
+                        <Field label="Profit Lock — Lock At">
+                          <input
+                            type="number"
+                            placeholder="min profit"
+                            value={leg.profit_lock?.lock_minimum_profit_at ?? ""}
+                            onChange={(e) =>
+                              updateLeg(idx, "profit_lock", {
+                                ...(leg.profit_lock || {}),
+                                lock_minimum_profit_at:
+                                  e.target.value === "" ? null : Number(e.target.value),
+                              })
                             }
                           />
                         </Field>
@@ -865,6 +1035,54 @@ export default function App() {
                       </div>
                     </div>
                   ))}
+                  <div
+                    className="msg"
+                    style={{ marginTop: 12, background: "var(--accent-soft)" }}
+                  >
+                    <strong>Leg interconnection</strong>
+                    <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+                      {config.legs.map((leg) => {
+                        const bits = [];
+                        if (leg.idle) bits.push("IDLE — waits for Execute_Leg");
+                        if (leg.wait_and_trade) bits.push(`W&T ${leg.wait_and_trade}`);
+                        if (leg.on_target && leg.on_target !== "None") {
+                          let t = `OnTarget → ${leg.on_target}`;
+                          if (leg.on_target_leg_id) t += ` #${leg.on_target_leg_id}`;
+                          if (
+                            leg.target_portfolio_name &&
+                            (leg.on_target.includes("Portfolio") ||
+                              leg.on_target.includes("ReEntry") ||
+                              leg.on_target.includes("ReExecute"))
+                          )
+                            t += ` (${leg.target_portfolio_name})`;
+                          bits.push(t);
+                        }
+                        if (leg.on_sl && leg.on_sl !== "None") {
+                          let t = `OnSL → ${leg.on_sl}`;
+                          if (leg.on_sl_leg_id) t += ` #${leg.on_sl_leg_id}`;
+                          if (leg.sl_portfolio_name) t += ` (${leg.sl_portfolio_name})`;
+                          bits.push(t);
+                        }
+                        if (leg.hedge_required) bits.push("needs Dynamic Hedge");
+                        return (
+                          <li key={leg.id}>
+                            <span className="mono">#{leg.id}</span> {leg.transaction}{" "}
+                            {leg.option_type} {leg.relative_strike}:{" "}
+                            {bits.length ? bits.join(" · ") : "no follow-up action"}
+                          </li>
+                        );
+                      })}
+                      {config.extra?.combined_wait_and_trade && (
+                        <li>
+                          Combined W&T {config.extra.combined_wait_and_trade} — portfolio waits
+                          before placing any legs
+                        </li>
+                      )}
+                      {config.move_sl_to_cost && (
+                        <li>Move SL to Cost armed on sibling legs after one SL hit</li>
+                      )}
+                    </ul>
+                  </div>
                 </div>
               )}
 
@@ -1357,7 +1575,7 @@ export default function App() {
                     <div className="actions-row">
                       <button
                         className="btn btn-primary"
-                        disabled={busy}
+                        disabled={busy || (broker?.is_live && connState !== "LIVE")}
                         onClick={() =>
                           act(async () => {
                             if (broker?.is_live) {
@@ -1370,6 +1588,11 @@ export default function App() {
                       >
                         {broker?.is_live ? "Execute LIVE" : "Execute"}
                       </button>
+                      {broker?.is_live && connState !== "LIVE" && (
+                        <span className="msg error" style={{ margin: 0, padding: "6px 10px" }}>
+                          Feed not LIVE — {connDetail || "login / ping first"}
+                        </span>
+                      )}
                       <button
                         className="btn"
                         disabled={busy}
@@ -1638,20 +1861,19 @@ export default function App() {
               <table>
                 <thead>
                   <tr>
-                    <th>Portfolio</th>
                     <th>Symbol</th>
                     <th>Side</th>
                     <th>Qty</th>
                     <th>Avg</th>
                     <th>LTP</th>
                     <th>PnL</th>
-                    <th>Tag</th>
+                    <th>Qty / %</th>
+                    <th>Quick Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {positions.map((p) => (
-                    <tr key={p.id}>
-                      <td>{p.portfolio_name}</td>
+                    <tr key={p.id || p.trading_symbol}>
                       <td className="mono">{p.trading_symbol}</td>
                       <td>
                         {p.transaction} {p.option_type}
@@ -1660,7 +1882,60 @@ export default function App() {
                       <td className="mono">{fmt(p.avg_price)}</td>
                       <td className="mono">{fmt(p.ltp)}</td>
                       <td className={`mono ${pnlClass(p.pnl)}`}>{fmt(p.pnl)}</td>
-                      <td>{p.strategy_tag}</td>
+                      <td>
+                        <input
+                          style={{ width: 72 }}
+                          placeholder="1 or 50%"
+                          value={posDraft[p.trading_symbol]?.value || ""}
+                          onChange={(e) =>
+                            setPosDraft((d) => ({
+                              ...d,
+                              [p.trading_symbol]: { value: e.target.value },
+                            }))
+                          }
+                        />
+                      </td>
+                      <td>
+                        <div className="actions-row" style={{ flexWrap: "wrap", gap: 4 }}>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => runPosAction(p, "part_exit", posDraft[p.trading_symbol]?.value || "1")}
+                          >
+                            Exit
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => runPosAction(p, "part_entry", posDraft[p.trading_symbol]?.value || "1")}
+                          >
+                            Add
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => runPosAction(p, "part_exit", "50%")}
+                          >
+                            Exit 50%
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => runPosAction(p, "squareoff", "100%")}
+                          >
+                            SqOff
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            disabled={!broker?.is_live || connState !== "LIVE"}
+                            title="Exit this expiry and open next expiry same strike"
+                            onClick={() => runPosAction(p, "roll", posDraft[p.trading_symbol]?.value || "100%")}
+                          >
+                            Roll
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   ))}
                   {positions.length === 0 && (

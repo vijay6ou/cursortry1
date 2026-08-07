@@ -851,6 +851,13 @@ class JainamBroker:
                     opt = OptionType.CE
                 seg = str(row.get("ExchangeSegment") or "NSEFO")
                 mtm = float(row.get("MTM") or row.get("UnrealizedMTM") or row.get("RealizedMTM") or 0)
+                raw_iid = row.get("ExchangeInstrumentId") or row.get("ExchangeInstrumentID")
+                try:
+                    iid = int(raw_iid) if raw_iid not in (None, "", 0, "0") else None
+                except Exception:
+                    iid = None
+                if iid:
+                    self.register_instrument(tsym, iid)
                 out.append(
                     Position(
                         portfolio_id=portfolio_id or "LIVE",
@@ -865,6 +872,7 @@ class JainamBroker:
                         avg_price=avg,
                         ltp=float(row.get("LTP") or row.get("LastTradedPrice") or 0),
                         pnl=mtm,
+                        exchange_instrument_id=iid,
                     )
                 )
             # Enrich LTP from live feed when broker omits it
@@ -902,6 +910,195 @@ class JainamBroker:
             if p.trading_symbol == trading_symbol and p.qty > 0:
                 return True
         return False
+
+    def _resolve_part_qty(self, open_qty: int, value: str, action: str) -> int:
+        raw = (value or "").strip()
+        if raw.endswith("%"):
+            pct = float(raw[:-1] or 0)
+            qty = int(round(open_qty * pct / 100.0))
+        else:
+            qty = int(float(raw or 0))
+        if action == "exit":
+            return max(0, min(open_qty, qty))
+        return max(0, qty)
+
+    def adjust_live_position(
+        self,
+        *,
+        trading_symbol: str,
+        action: str,
+        value: str,
+        exchange: str = "NSEFO",
+        exchange_instrument_id: int | None = None,
+        transaction: str = "BUY",
+        product: str = "NRML",
+    ) -> dict:
+        """part_exit / part_entry / squareoff against live Jainam net position."""
+        positions = self.list_positions()
+        pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
+        if not pos and exchange_instrument_id:
+            pos = next(
+                (p for p in positions if p.exchange_instrument_id == exchange_instrument_id),
+                None,
+            )
+        if not pos:
+            raise JainamAPIError(f"No open position for {trading_symbol}")
+
+        iid = exchange_instrument_id or pos.exchange_instrument_id
+        if not iid:
+            iid = self.instrument_ids.get(trading_symbol)
+        if not iid:
+            raise JainamAPIError(f"Missing exchangeInstrumentID for {trading_symbol}")
+
+        self.register_instrument(trading_symbol, int(iid))
+        open_qty = pos.qty
+        if action == "squareoff":
+            qty = open_qty
+            side = "SELL" if pos.transaction == TransactionType.BUY else "BUY"
+        elif action == "part_exit":
+            qty = self._resolve_part_qty(open_qty, value, "exit")
+            side = "SELL" if pos.transaction == TransactionType.BUY else "BUY"
+        elif action == "part_entry":
+            qty = self._resolve_part_qty(open_qty, value, "entry")
+            side = pos.transaction.value
+        else:
+            raise JainamAPIError(f"Unknown action {action}")
+        if qty <= 0:
+            raise JainamAPIError("Quantity resolved to 0")
+
+        order = Order(
+            portfolio_id=pos.portfolio_id or "LIVE",
+            portfolio_name=pos.portfolio_name,
+            leg_id=0,
+            exchange=pos.exchange,
+            trading_symbol=trading_symbol,
+            transaction=TransactionType.BUY if side == "BUY" else TransactionType.SELL,
+            option_type=pos.option_type,
+            product=pos.product,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            is_exit=action in ("part_exit", "squareoff"),
+        )
+        placed = self.place_order(order)
+        return {
+            "ok": placed.status != OrderStatus.REJECTED,
+            "order": placed.model_dump(mode="json"),
+            "action": action,
+            "qty": qty,
+            "side": side,
+        }
+
+    def roll_live_position(
+        self,
+        *,
+        trading_symbol: str,
+        exchange_instrument_id: int | None = None,
+        value: str = "100%",
+        option_type: str | None = None,
+        strike: float | None = None,
+        expiry: str | None = None,
+    ) -> dict:
+        """Exit current contract and open same structure on the next available expiry."""
+        from datetime import date as date_cls
+
+        from app.market.live_instruments import live_instruments
+
+        positions = self.list_positions()
+        pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
+        if not pos:
+            raise JainamAPIError(f"No open position for {trading_symbol}")
+
+        # Parse symbol like "NIFTY 11AUG2026 CE 25200"
+        import re
+
+        m = re.match(
+            r"^([A-Z0-9]+)\s+(\d{1,2}[A-Z]{3}\d{4})\s+(CE|PE)\s+(\d+(?:\.\d+)?)$",
+            trading_symbol.strip().upper(),
+        )
+        if m:
+            underlying, exp_s, opt, strike_s = m.groups()
+            option_type = option_type or opt
+            strike = strike if strike is not None else float(strike_s)
+            try:
+                cur_exp = datetime.strptime(exp_s, "%d%b%Y").date()
+            except ValueError:
+                cur_exp = date_cls.fromisoformat(expiry) if expiry else None
+        else:
+            underlying = trading_symbol.split()[0].upper()
+            option_type = option_type or pos.option_type.value
+            strike = strike if strike is not None else pos.strike
+            cur_exp = date_cls.fromisoformat(expiry) if expiry else pos.expiry
+
+        if not live_instruments.loaded:
+            live_instruments.load()
+        exps = live_instruments.expiries(underlying)
+        if not exps:
+            raise JainamAPIError(f"No expiries for {underlying}")
+        next_exps = [e for e in exps if cur_exp is None or e > cur_exp]
+        if not next_exps:
+            raise JainamAPIError("No later expiry available to roll into")
+        target_exp = next_exps[0]
+        if strike is None:
+            raise JainamAPIError("Strike required to roll")
+
+        # Exit current
+        exit_res = self.adjust_live_position(
+            trading_symbol=trading_symbol,
+            action="part_exit" if value not in ("100%", "100") else "squareoff",
+            value=value,
+            exchange=pos.exchange.value,
+            exchange_instrument_id=exchange_instrument_id or pos.exchange_instrument_id,
+            transaction=pos.transaction.value,
+            product=pos.product.value,
+        )
+        qty = int(exit_res.get("qty") or 0)
+        if qty <= 0:
+            raise JainamAPIError("Roll exit qty is 0")
+
+        # Resolve next contract
+        series = "OPTIDX" if pos.exchange == Exchange.NSEFO else "IO"
+        resolved = self.client.resolve_option(
+            symbol=underlying,
+            expiry_date=target_exp.strftime("%d%b%Y"),
+            option_type=option_type,
+            strike_price=int(strike),
+            exchange_segment=pos.exchange.value,
+            series=series,
+        )
+        if not resolved:
+            raise JainamAPIError(
+                f"Could not resolve {underlying} {target_exp} {option_type} {strike}"
+            )
+        info = resolved[0]
+        new_iid = int(info.get("ExchangeInstrumentID") or info.get("exchangeInstrumentID"))
+        new_sym = (
+            info.get("DisplayName")
+            or info.get("Description")
+            or f"{underlying} {target_exp.strftime('%d%b%Y').upper()} {option_type} {int(strike)}"
+        )
+        self.register_instrument(new_sym, new_iid)
+        entry = Order(
+            portfolio_id="LIVE",
+            portfolio_name=new_sym,
+            leg_id=0,
+            exchange=pos.exchange,
+            trading_symbol=new_sym,
+            transaction=pos.transaction,
+            option_type=OptionType.CE if option_type == "CE" else OptionType.PE,
+            product=pos.product,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            is_exit=False,
+        )
+        placed = self.place_order(entry)
+        return {
+            "ok": placed.status != OrderStatus.REJECTED,
+            "exit": exit_res,
+            "entry": placed.model_dump(mode="json"),
+            "rolled_to": new_sym,
+            "expiry": target_exp.isoformat(),
+            "qty": qty,
+        }
 
 
 # Singleton client used across the app

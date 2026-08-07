@@ -17,6 +17,7 @@ from app.market.instruments import UNDERLYINGS, instrument_master
 from app.models.schemas import (
     ApiResponse,
     PartEntryExitRequest,
+    PositionActionRequest,
     PortfolioConfig,
     StrategyTag,
     UserAccount,
@@ -31,6 +32,14 @@ def broker_status():
     from app.brokers.runtime import broker_status as status_fn
 
     return status_fn()
+
+
+@router.get("/broker/ping")
+def broker_ping(repair: bool = True):
+    """Active heartbeat against Jainam interactive + market data."""
+    from app.brokers.runtime import broker_ping as ping_fn
+
+    return ping_fn(auto_repair=repair)
 
 
 class ModeRequest(BaseModel):
@@ -540,6 +549,73 @@ def order_to_market(order_id: str):
 @router.get("/positions")
 def list_positions(portfolio_id: Optional[str] = None):
     return [p.model_dump(mode="json") for p in broker.list_positions(portfolio_id)]
+
+
+@router.post("/positions/action")
+def position_action(req: PositionActionRequest):
+    """Part exit/entry, square-off, or roll a position (LIVE or SIM portfolio leg)."""
+    settings = get_settings()
+    action = (req.action or "").strip().lower()
+    if action not in ("part_exit", "part_entry", "squareoff", "roll"):
+        raise HTTPException(400, "action must be part_exit|part_entry|squareoff|roll")
+
+    # SIM path — use engine when portfolio exists
+    if not settings.is_live and req.portfolio_id and req.portfolio_id != "LIVE":
+        try:
+            if action == "squareoff":
+                if req.leg_id is not None:
+                    return engine.part_entry_exit(
+                        req.portfolio_id, req.leg_id, "100%", "exit"
+                    ).model_dump(mode="json")
+                return engine.square_off(req.portfolio_id, "Position SqOff").model_dump(
+                    mode="json"
+                )
+            if action in ("part_exit", "part_entry"):
+                return engine.part_entry_exit(
+                    req.portfolio_id,
+                    req.leg_id,
+                    req.value,
+                    "exit" if action == "part_exit" else "entry",
+                ).model_dump(mode="json")
+            raise HTTPException(400, "Roll is only supported in LIVE mode currently")
+        except Exception as e:
+            raise HTTPException(400, str(e))
+
+    # LIVE path
+    if settings.is_live:
+        phrase = settings.live_confirm_phrase
+        if req.confirm != phrase:
+            raise HTTPException(
+                400,
+                f"LIVE position actions require confirm='{phrase}'",
+            )
+        from app.brokers.jainam_xts import JainamAPIError, jainam_broker
+
+        try:
+            if action == "roll":
+                return jainam_broker.roll_live_position(
+                    trading_symbol=req.trading_symbol,
+                    exchange_instrument_id=req.exchange_instrument_id,
+                    value=req.value or "100%",
+                    option_type=req.option_type,
+                    strike=req.strike,
+                    expiry=req.expiry,
+                )
+            return jainam_broker.adjust_live_position(
+                trading_symbol=req.trading_symbol,
+                action=action,
+                value=req.value or ("100%" if action == "squareoff" else "1"),
+                exchange=req.exchange or "NSEFO",
+                exchange_instrument_id=req.exchange_instrument_id,
+                transaction=req.transaction or "BUY",
+                product=req.product or "NRML",
+            )
+        except JainamAPIError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(400, str(e))
+
+    raise HTTPException(400, "Provide portfolio_id for simulator position actions")
 
 
 # --------------------------------------------------------------------------- enums helper for UI

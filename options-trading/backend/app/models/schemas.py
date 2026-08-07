@@ -395,6 +395,7 @@ class Position(BaseModel):
     strategy_tag: str = "DEFAULT"
     strike: Optional[float] = None
     expiry: Optional[date] = None
+    exchange_instrument_id: Optional[int] = None
 
 
 class StrategyTag(BaseModel):
@@ -482,6 +483,24 @@ class PartEntryExitRequest(BaseModel):
     leg_id: Optional[int] = None  # None = all active legs
     value: str  # "1" or "50%"
     action: str  # "entry" | "exit"
+
+
+class PositionActionRequest(BaseModel):
+    """Quick actions on an open position (SIM engine leg or LIVE broker net)."""
+
+    action: str  # part_exit | part_entry | squareoff | roll
+    trading_symbol: str
+    portfolio_id: Optional[str] = None
+    leg_id: Optional[int] = None
+    value: str = "100%"  # lots ("1") or percent ("50%")
+    exchange: Optional[str] = None
+    exchange_instrument_id: Optional[int] = None
+    transaction: Optional[str] = None  # current position side BUY/SELL
+    product: Optional[str] = "NRML"
+    option_type: Optional[str] = None
+    strike: Optional[float] = None
+    expiry: Optional[str] = None  # ISO date of current leg
+    confirm: Optional[str] = None  # required for LIVE
 
 
 class PortfolioCreateRequest(BaseModel):

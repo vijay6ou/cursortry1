@@ -136,6 +136,31 @@ button {
   font-weight: 600;
 }
 
+.conn-pill.conn-live {
+  border-color: rgba(6, 118, 71, 0.35);
+  background: rgba(6, 118, 71, 0.12);
+}
+.conn-pill.conn-live strong {
+  color: var(--ok);
+}
+.conn-pill.conn-degraded {
+  border-color: rgba(181, 71, 8, 0.35);
+  background: rgba(181, 71, 8, 0.12);
+}
+.conn-pill.conn-degraded strong {
+  color: var(--warn);
+}
+.conn-pill.conn-dead {
+  border-color: rgba(180, 35, 24, 0.4);
+  background: rgba(180, 35, 24, 0.12);
+}
+.conn-pill.conn-dead strong {
+  color: var(--danger);
+}
+.conn-pill.conn-sim {
+  border-color: rgba(15, 107, 76, 0.2);
+}
+
 .tabs {
   display: flex;
   gap: 6px;
