@@ -398,6 +398,35 @@ class Position(BaseModel):
     exchange_instrument_id: Optional[int] = None
 
 
+class StrategyGroupDefaults(BaseModel):
+    """Shared snappy defaults applied to every portfolio under a strategy tag/group."""
+
+    product: Optional[str] = None
+    buy_trades_first: Optional[bool] = None
+    tgt_sl_on_per_lot: Optional[bool] = None
+    move_sl_to_cost: Optional[bool] = None
+    positional: Optional[bool] = None
+    allow_far_strikes: Optional[bool] = None
+    legs_execution: Optional[str] = None
+    on_leg_fail: Optional[str] = None
+    default_lots: Optional[int] = None
+    start_time: Optional[str] = None  # HH:MM:SS
+    end_time: Optional[str] = None
+    sqoff_time: Optional[str] = None
+    entry_order_type: Optional[str] = None
+    exit_order_type: Optional[str] = None
+    execution_mode: Optional[str] = None
+    # Leg-level defaults cascaded onto all legs
+    target_type: Optional[str] = None
+    target_value: Optional[str] = None
+    sl_type: Optional[str] = None
+    sl_value: Optional[str] = None
+    on_target: Optional[str] = None
+    on_sl: Optional[str] = None
+    reexecute_count: Optional[int] = None
+    order_slicing: Optional[str] = None
+
+
 class StrategyTag(BaseModel):
     name: str
     max_profit: Optional[float] = None
@@ -409,6 +438,8 @@ class StrategyTag(BaseModel):
     hold_sell_seconds: float = 0.0
     enabled: bool = True
     pnl: float = 0.0
+    # Group defaults — edit once, apply to all portfolios with this tag
+    defaults: StrategyGroupDefaults = Field(default_factory=StrategyGroupDefaults)
 
 
 class UserAccount(BaseModel):
@@ -502,16 +533,16 @@ class PositionActionRequest(BaseModel):
     expiry: Optional[str] = None  # ISO date of current leg
     # next_expiry | closer_atm | farther_atm
     roll_mode: Optional[str] = "next_expiry"
-    steps: int = 1  # strike steps toward/away from ATM
+    steps: int = 1  # strike steps toward/away from ATM (1..5)
+    dry_run: bool = False  # preview only — no orders
     confirm: Optional[str] = None  # required for LIVE
 
 
-class PortfolioCreateRequest(BaseModel):
-    config: PortfolioConfig
-
-
-class PortfolioUpdateRequest(BaseModel):
-    config: PortfolioConfig
+class PortfolioCloneRequest(BaseModel):
+    symbol: Optional[str] = None  # retarget to another index/script
+    name: Optional[str] = None
+    strategy_tag: Optional[str] = None
+    apply_group_defaults: bool = True
 
 
 class ApiResponse(BaseModel):

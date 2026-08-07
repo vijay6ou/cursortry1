@@ -17,6 +17,7 @@ from app.market.instruments import UNDERLYINGS, instrument_master
 from app.models.schemas import (
     ApiResponse,
     PartEntryExitRequest,
+    PortfolioCloneRequest,
     PositionActionRequest,
     PortfolioConfig,
     StrategyTag,
@@ -367,6 +368,19 @@ def strategy_sqoff(tag: str):
     return ApiResponse(message=f"Squared off {len(done)} portfolios", data=done)
 
 
+@router.post("/strategies/{tag}/apply-defaults")
+def apply_strategy_defaults(tag: str):
+    """Push strategy-group defaults onto all inactive portfolios under this tag."""
+    try:
+        updated = engine.apply_tag_defaults_to_group(tag)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return ApiResponse(
+        message=f"Applied group defaults to {len(updated)} portfolios",
+        data=updated,
+    )
+
+
 # --------------------------------------------------------------------------- users
 @router.get("/users")
 def list_users():
@@ -406,6 +420,22 @@ def create_portfolio(config: PortfolioConfig):
     if meta:
         config.exchange = meta["exchange"]
     rt = engine.create_portfolio(config)
+    return rt.model_dump(mode="json")
+
+
+@router.post("/portfolios/{pid}/clone")
+def clone_portfolio(pid: str, body: PortfolioCloneRequest = PortfolioCloneRequest()):
+    """Clone a portfolio, optionally retargeting symbol/index and applying group defaults."""
+    try:
+        rt = engine.clone_portfolio(
+            pid,
+            symbol=body.symbol,
+            name=body.name,
+            strategy_tag=body.strategy_tag,
+            apply_group_defaults=body.apply_group_defaults,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return rt.model_dump(mode="json")
 
 
@@ -559,6 +589,29 @@ def position_action(req: PositionActionRequest):
     if action not in ("part_exit", "part_entry", "squareoff", "roll"):
         raise HTTPException(400, "action must be part_exit|part_entry|squareoff|roll")
 
+    steps = max(1, min(5, int(req.steps or 1)))
+
+    # Roll dry-run preview (LIVE or when broker available)
+    if action == "roll" and req.dry_run:
+        from app.brokers.jainam_xts import JainamAPIError, jainam_broker
+
+        try:
+            return jainam_broker.roll_live_position(
+                trading_symbol=req.trading_symbol,
+                exchange_instrument_id=req.exchange_instrument_id,
+                value=req.value or "100%",
+                option_type=req.option_type,
+                strike=req.strike,
+                expiry=req.expiry,
+                roll_mode=req.roll_mode or "next_expiry",
+                steps=steps,
+                dry_run=True,
+            )
+        except JainamAPIError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(400, str(e))
+
     # SIM path — use engine when portfolio exists
     if not settings.is_live and req.portfolio_id and req.portfolio_id != "LIVE":
         try:
@@ -601,7 +654,8 @@ def position_action(req: PositionActionRequest):
                     strike=req.strike,
                     expiry=req.expiry,
                     roll_mode=req.roll_mode or "next_expiry",
-                    steps=req.steps or 1,
+                    steps=steps,
+                    dry_run=False,
                 )
             return jainam_broker.adjust_live_position(
                 trading_symbol=req.trading_symbol,

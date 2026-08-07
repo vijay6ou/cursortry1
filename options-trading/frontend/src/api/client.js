@@ -40,6 +40,15 @@ export const api = {
     req(`/api/strategies/${encodeURIComponent(tag)}/squareoff`, {
       method: "POST",
     }),
+  applyTagDefaults: (tag) =>
+    req(`/api/strategies/${encodeURIComponent(tag)}/apply-defaults`, {
+      method: "POST",
+    }),
+  clonePortfolio: (id, body = {}) =>
+    req(`/api/portfolios/${id}/clone`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   users: () => req("/api/users"),
   userSqOff: (id) => req(`/api/users/${id}/squareoff`, { method: "POST" }),
   portfolios: () => req("/api/portfolios"),

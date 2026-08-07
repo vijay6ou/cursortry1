@@ -216,31 +216,33 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [p, o, pos, t, b] = await Promise.all([
+      const [p, o, pos, b] = await Promise.all([
         api.portfolios(),
         api.orders(),
         api.positions(),
-        api.tags(),
         api.brokerStatus(),
       ]);
       setPortfolios(p);
       setOrders(o);
       setPositions(pos);
-      setTags(t);
       setBroker(b);
       if (b?.is_live && b?.jainam?.interactive_logged_in) {
         try {
           const bal = await api.brokerBalance();
           setBalance(bal?.balance || null);
         } catch {
-          setBalance(null);
+          /* keep previous balance to avoid pill flicker */
         }
-      } else {
-        setBalance(null);
       }
     } catch (e) {
       /* ignore transient */
     }
+  }, []);
+
+  const refreshTags = useCallback(async () => {
+    try {
+      setTags(await api.tags());
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -257,17 +259,23 @@ export default function App() {
         const ex = await api.expiries("NIFTY");
         setExpiries(ex);
         setConfig((c) => ({ ...c, expiry: ex[0] }));
+        await refreshTags();
         await refresh();
       } catch (e) {
         flash(e.message, true);
       }
     })();
+  }, [refresh, refreshTags]);
+
+  useEffect(() => {
+    const id = setInterval(refresh, 2500);
+    return () => clearInterval(id);
   }, [refresh]);
 
   useEffect(() => {
-    const id = setInterval(refresh, 1200);
+    const id = setInterval(refreshTags, 15000);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refreshTags]);
 
   // Real broker heartbeat — separate from book refresh
   useEffect(() => {
@@ -289,7 +297,7 @@ export default function App() {
       }
     };
     tick();
-    const id = setInterval(tick, 4000);
+    const id = setInterval(tick, 8000);
     return () => {
       cancelled = true;
       clearInterval(id);
@@ -301,7 +309,7 @@ export default function App() {
       try {
         setUnderlyings(await api.underlyings());
       } catch {}
-    }, 1000);
+    }, 2000);
     return () => clearInterval(id);
   }, []);
 
@@ -328,20 +336,62 @@ export default function App() {
     setConfig((c) => ({ ...c, expiry: ex[0], symbol, exchange: meta?.exchange || c.exchange }));
   };
 
+  const applyGroupDefaultsLocal = (cfg, tagList) => {
+    const tag = (tagList || []).find((t) => t.name === cfg.strategy_tag);
+    const d = tag?.defaults;
+    if (!d) return cfg;
+    const next = structuredClone(cfg);
+    if (d.product != null) next.product = d.product;
+    if (d.buy_trades_first != null) next.buy_trades_first = d.buy_trades_first;
+    if (d.tgt_sl_on_per_lot != null) next.tgt_sl_on_per_lot = d.tgt_sl_on_per_lot;
+    if (d.move_sl_to_cost != null) next.move_sl_to_cost = d.move_sl_to_cost;
+    if (d.positional != null) next.positional = d.positional;
+    if (d.allow_far_strikes != null) next.allow_far_strikes = d.allow_far_strikes;
+    if (d.legs_execution != null) next.legs_execution = d.legs_execution;
+    if (d.on_leg_fail != null) next.on_leg_fail = d.on_leg_fail;
+    if (d.default_lots != null) next.default_lots = d.default_lots;
+    if (d.start_time != null) next.start_time = d.start_time;
+    if (d.end_time != null) next.end_time = d.end_time;
+    if (d.sqoff_time != null) next.sqoff_time = d.sqoff_time;
+    if (d.entry_order_type != null) next.entry = { ...next.entry, order_type: d.entry_order_type };
+    if (d.exit_order_type != null) next.exit = { ...next.exit, order_type: d.exit_order_type };
+    if (d.execution_mode != null) next.entry = { ...next.entry, execution_mode: d.execution_mode };
+    if (d.reexecute_count != null)
+      next.other = { ...next.other, reexecute_count: d.reexecute_count };
+    next.legs = (next.legs || []).map((leg) => ({
+      ...leg,
+      lots: d.default_lots != null ? d.default_lots : leg.lots,
+      target_type: d.target_type != null ? d.target_type : leg.target_type,
+      target_value: d.target_value != null ? d.target_value : leg.target_value,
+      sl_type: d.sl_type != null ? d.sl_type : leg.sl_type,
+      sl_value: d.sl_value != null ? d.sl_value : leg.sl_value,
+      on_target: d.on_target != null ? d.on_target : leg.on_target,
+      on_sl: d.on_sl != null ? d.on_sl : leg.on_sl,
+    }));
+    return next;
+  };
+
   const applyTemplate = (name) => {
     const t = templates.find((x) => x.name === name);
     if (!t) return;
-    setConfig((c) => ({
-      ...c,
-      predefined_strategy: name,
-      name: name,
-      legs: t.legs.map((l, i) => ({
-        ...emptyLeg(i + 1),
-        ...l,
-        lots: c.default_lots,
-        expiry: c.expiry,
-      })),
-    }));
+    setConfig((c) => {
+      const next = {
+        ...c,
+        predefined_strategy: name,
+        name: name,
+        legs: t.legs.map((l, i) => ({
+          ...emptyLeg(i + 1),
+          ...l,
+          lots: c.default_lots,
+          expiry: c.expiry,
+        })),
+      };
+      return applyGroupDefaultsLocal(next, tags);
+    });
+  };
+
+  const onStrategyTagChange = (tagName) => {
+    setConfig((c) => applyGroupDefaultsLocal({ ...c, strategy_tag: tagName }, tags));
   };
 
   const addLeg = () => {
@@ -478,35 +528,36 @@ export default function App() {
           </span>
           <span className={`pill conn-pill ${connClass}`} title={connDetail}>
             Feed{" "}
-            <strong>
-              {connState}
-              {conn?.ping_ms != null ? ` · ${Math.round(conn.ping_ms)}ms` : ""}
+            <strong className="mono tabular">
+              {String(connState).padEnd(4, "\u00a0")}
+              {conn?.ping_ms != null
+                ? ` · ${String(Math.round(conn.ping_ms)).padStart(3, "\u00a0")}ms`
+                : " · —\u00a0\u00a0ms"}
               {conn?.connection?.last_tick_age_sec != null
-                ? ` · ${Number(conn.connection.last_tick_age_sec).toFixed(0)}s`
+                ? ` · ${String(Math.round(Number(conn.connection.last_tick_age_sec))).padStart(2, "\u00a0")}s`
                 : ""}
             </strong>
           </span>
-          <span className="pill">
-            Orders <strong>{orders.length}</strong>
+          <span className="pill tabular">
+            Orders <strong>{String(orders.length).padStart(2, "\u00a0")}</strong>
           </span>
-          <span className="pill">
-            Pos <strong>{positions.length}</strong>
+          <span className="pill tabular">
+            Pos <strong>{String(positions.length).padStart(2, "\u00a0")}</strong>
           </span>
-          {balance?.BalanceList?.[0]?.limitObject?.RMSSubLimits && (
-            <span className="pill">
-              Margin{" "}
-              <strong>
-                {fmt(
-                  Number(
-                    balance.BalanceList[0].limitObject.RMSSubLimits.netMarginAvailable || 0
+          <span className={`pill tabular ${pnlClass(totalPnl)}`}>
+            Net PnL <strong className="mono">{fmt(totalPnl)}</strong>
+          </span>
+          <span className="pill pill-margin tabular">
+            Margin{" "}
+            <strong className="mono">
+              {balance?.BalanceList?.[0]?.limitObject?.RMSSubLimits
+                ? fmt(
+                    Number(
+                      balance.BalanceList[0].limitObject.RMSSubLimits.netMarginAvailable || 0
+                    )
                   )
-                )}
-              </strong>
-            </span>
-          )}
-          <span className="pill">
-            Net PnL{" "}
-            <strong className={pnlClass(totalPnl)}>{fmt(totalPnl)}</strong>
+                : "—"}
+            </strong>
           </span>
           <button
             className="btn btn-warn"
@@ -585,12 +636,14 @@ export default function App() {
         ))}
       </div>
 
-      {(msg || err) && <div className={`msg ${err ? "error" : ""}`}>{err || msg}</div>}
-      {(connDetail || broker?.warning) && connState !== "LIVE" && connState !== "SIM" && (
-        <div className={`msg ${connState === "DEGRADED" ? "" : "error"}`}>
-          {connDetail || broker?.warning}
-        </div>
-      )}
+      <div className={`msg-slot ${(msg || err) ? "has-msg" : ""} ${(err || (connDetail && connState !== "LIVE" && connState !== "SIM")) ? "error" : ""}`}>
+        {(msg || err) && <div className={`msg ${err ? "error" : ""}`}>{err || msg}</div>}
+        {(connDetail || broker?.warning) && connState !== "LIVE" && connState !== "SIM" && !(msg || err) && (
+          <div className={`msg ${connState === "DEGRADED" ? "" : "error"}`}>
+            {connDetail || broker?.warning}
+          </div>
+        )}
+      </div>
 
       <nav className="tabs">
         {[
@@ -736,7 +789,7 @@ export default function App() {
                 <Field label="Strategy Tag">
                   <select
                     value={config.strategy_tag}
-                    onChange={(e) => set("strategy_tag", e.target.value)}
+                    onChange={(e) => onStrategyTagChange(e.target.value)}
                   >
                     {tags.map((t) => (
                       <option key={t.name}>{t.name}</option>
@@ -1550,6 +1603,7 @@ export default function App() {
       {tab === "book" && (
         <PortfoliosPanel
           portfolios={portfolios}
+          underlyings={underlyings}
           fmt={fmt}
           pnlClass={pnlClass}
           act={act}
@@ -1575,11 +1629,19 @@ export default function App() {
           connLive={connState === "LIVE"}
           posDraft={posDraft}
           setPosDraft={setPosDraft}
+          underlyings={underlyings}
         />
       )}
 
       {tab === "strategies" && (
-        <TagsPanel tags={tags} fmt={fmt} pnlClass={pnlClass} act={act} api={api} />
+        <TagsPanel
+          tags={tags}
+          fmt={fmt}
+          pnlClass={pnlClass}
+          act={act}
+          api={api}
+          refresh={refreshTags}
+        />
       )}
 
       {tab === "chain" && <OptionChain underlyings={underlyings} />}

@@ -39,7 +39,7 @@ from app.engine.utils import (
     within_time,
 )
 from app.market.greeks import atm_strike, bs_greeks, round_to_strike
-from app.market.instruments import instrument_master, trading_symbol
+from app.market.instruments import UNDERLYINGS, instrument_master, trading_symbol
 from app.models.schemas import (
     LegConfig,
     LegRuntime,
@@ -68,10 +68,75 @@ class PortfolioEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.portfolios: dict[str, PortfolioRuntime] = {}
+        from app.models.schemas import StrategyGroupDefaults
+
         self.strategies: dict[str, StrategyTag] = {
-            "DEFAULT": StrategyTag(name="DEFAULT"),
-            "SCALPING": StrategyTag(name="SCALPING", max_loss=5000),
-            "POSITIONAL": StrategyTag(name="POSITIONAL", max_loss=15000),
+            "DEFAULT": StrategyTag(
+                name="DEFAULT",
+                defaults=StrategyGroupDefaults(
+                    product="MIS",
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    legs_execution="Parallel",
+                    on_leg_fail="ExitPlacedLegs",
+                    start_time="09:20:00",
+                    end_time="15:20:00",
+                    sqoff_time="15:25:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    execution_mode="Manual",
+                    target_type="Premium",
+                    target_value="65%",
+                    sl_type="Premium",
+                    sl_value="125%",
+                    on_target="SqOff",
+                    on_sl="SqOff",
+                    reexecute_count=3,
+                ),
+            ),
+            "SCALPING": StrategyTag(
+                name="SCALPING",
+                max_loss=5000,
+                defaults=StrategyGroupDefaults(
+                    product="MIS",
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    start_time="09:20:00",
+                    end_time="15:15:00",
+                    sqoff_time="15:20:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    target_type="Premium",
+                    target_value="30%",
+                    sl_type="Premium",
+                    sl_value="60%",
+                    on_target="SqOff",
+                    on_sl="SqOff",
+                    reexecute_count=5,
+                ),
+            ),
+            "POSITIONAL": StrategyTag(
+                name="POSITIONAL",
+                max_loss=15000,
+                defaults=StrategyGroupDefaults(
+                    product="NRML",
+                    positional=True,
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    start_time="09:20:00",
+                    end_time="15:20:00",
+                    sqoff_time="15:25:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    target_type="Premium",
+                    target_value="80%",
+                    sl_type="Premium",
+                    sl_value="150%",
+                    on_target="SqOff",
+                    on_sl="SqOff",
+                    reexecute_count=1,
+                ),
+            ),
         }
         self.users: dict[str, UserAccount] = {
             "SIMULATOR": UserAccount(id="SIMULATOR", name="Simulator", broker="SIMULATOR")
@@ -118,10 +183,15 @@ class PortfolioEngine:
             pass
 
     # ------------------------------------------------------------------ CRUD
-    def create_portfolio(self, config: PortfolioConfig) -> PortfolioRuntime:
+    def create_portfolio(self, config: PortfolioConfig, *, apply_defaults: bool = True) -> PortfolioRuntime:
         with self._lock:
+            if apply_defaults:
+                config = self.apply_group_defaults_to_config(config)
             if not config.legs and config.predefined_strategy:
                 config.legs = build_strategy_legs(config.predefined_strategy, config.default_lots)
+                # re-apply leg-level defaults after strategy legs built
+                if apply_defaults:
+                    config = self.apply_group_defaults_to_config(config)
             if not config.expiry:
                 exps = instrument_master.expiries(config.symbol)
                 config.expiry = exps[0] if exps else date.today()
@@ -179,6 +249,146 @@ class PortfolioEngine:
             if rt:
                 self._refresh_values(rt)
             return rt
+
+    def apply_group_defaults_to_config(self, config: PortfolioConfig) -> PortfolioConfig:
+        """Cascade strategy-tag group defaults onto a portfolio config (in place)."""
+        from datetime import time as time_cls
+
+        tag = self.strategies.get(config.strategy_tag)
+        if not tag or not tag.defaults:
+            return config
+        d = tag.defaults
+        data = d.model_dump(exclude_none=True)
+        if not data:
+            return config
+
+        def _parse_time(s: str):
+            parts = [int(x) for x in str(s).split(":")]
+            while len(parts) < 3:
+                parts.append(0)
+            return time_cls(parts[0], parts[1], parts[2])
+
+        if "product" in data:
+            config.product = data["product"]
+        for bool_key in (
+            "buy_trades_first",
+            "tgt_sl_on_per_lot",
+            "move_sl_to_cost",
+            "positional",
+            "allow_far_strikes",
+        ):
+            if bool_key in data:
+                setattr(config, bool_key, data[bool_key])
+        if "legs_execution" in data:
+            config.legs_execution = data["legs_execution"]
+        if "on_leg_fail" in data:
+            config.on_leg_fail = data["on_leg_fail"]
+        if "default_lots" in data:
+            config.default_lots = int(data["default_lots"])
+        if "start_time" in data:
+            config.start_time = _parse_time(data["start_time"])
+        if "end_time" in data:
+            config.end_time = _parse_time(data["end_time"])
+        if "sqoff_time" in data:
+            config.sqoff_time = _parse_time(data["sqoff_time"])
+        if "entry_order_type" in data:
+            config.entry.order_type = data["entry_order_type"]
+        if "exit_order_type" in data:
+            config.exit.order_type = data["exit_order_type"]
+        if "execution_mode" in data:
+            config.entry.execution_mode = data["execution_mode"]
+        if "reexecute_count" in data:
+            config.other.reexecute_count = int(data["reexecute_count"])
+        if "order_slicing" in data:
+            config.other.order_slicing = data["order_slicing"]
+
+        for leg in config.legs:
+            if "target_type" in data:
+                leg.target_type = data["target_type"]
+            if "target_value" in data:
+                leg.target_value = data["target_value"]
+            if "sl_type" in data:
+                leg.sl_type = data["sl_type"]
+            if "sl_value" in data:
+                leg.sl_value = data["sl_value"]
+            if "on_target" in data:
+                leg.on_target = data["on_target"]
+            if "on_sl" in data:
+                leg.on_sl = data["on_sl"]
+            if "default_lots" in data:
+                leg.lots = int(data["default_lots"])
+        return config
+
+    def apply_tag_defaults_to_group(self, tag_name: str) -> list[str]:
+        """Push group defaults onto every non-active portfolio with this strategy tag."""
+        updated: list[str] = []
+        with self._lock:
+            tag = self.strategies.get(tag_name)
+            if not tag:
+                raise ValueError(f"Unknown strategy tag {tag_name}")
+            for rt in list(self.portfolios.values()):
+                if rt.config.strategy_tag != tag_name:
+                    continue
+                if rt.status in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                ):
+                    continue
+                cfg = rt.config.model_copy(deep=True)
+                cfg = self.apply_group_defaults_to_config(cfg)
+                self.portfolios[cfg.id] = PortfolioRuntime(
+                    config=cfg,
+                    status=rt.status,
+                    legs=[
+                        LegRuntime(
+                            config=leg,
+                            status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
+                        )
+                        for leg in cfg.legs
+                    ],
+                )
+                updated.append(cfg.id)
+        return updated
+
+    def clone_portfolio(
+        self,
+        pid: str,
+        *,
+        symbol: str | None = None,
+        name: str | None = None,
+        strategy_tag: str | None = None,
+        apply_group_defaults: bool = True,
+    ) -> PortfolioRuntime:
+        src = self.get_portfolio(pid)
+        if not src:
+            raise ValueError("Portfolio not found")
+        cfg = src.config.model_copy(deep=True)
+        from app.models.schemas import _id
+
+        cfg.id = _id()
+        cfg.name = name or f"{src.config.name} (clone)"
+        if strategy_tag:
+            cfg.strategy_tag = strategy_tag
+        if symbol and symbol != cfg.symbol:
+            cfg.symbol = symbol
+            meta = UNDERLYINGS.get(symbol)
+            if meta:
+                cfg.exchange = meta["exchange"]
+            exps = instrument_master.expiries(symbol)
+            if not exps:
+                try:
+                    from app.market.live_instruments import live_instruments
+
+                    if live_instruments.loaded:
+                        exps = live_instruments.expiries(symbol)
+                except Exception:
+                    pass
+            if exps:
+                cfg.expiry = exps[0]
+                for leg in cfg.legs:
+                    leg.expiry = cfg.expiry
+        return self.create_portfolio(cfg, apply_defaults=apply_group_defaults)
 
     # ------------------------------------------------------------------ actions
     def enable(self, pid: str) -> PortfolioRuntime:

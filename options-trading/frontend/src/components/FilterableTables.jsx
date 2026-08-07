@@ -1,7 +1,22 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { SortTh, TableToolbar, useTableQuery } from "./TableTools";
 
-export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio, refresh, api }) {
+const PAGE_SIZE = 25;
+
+export function PortfoliosPanel({
+  portfolios,
+  underlyings = [],
+  fmt,
+  pnlClass,
+  act,
+  loadPortfolio,
+  refresh,
+  api,
+}) {
+  const [cloneFor, setCloneFor] = useState(null); // portfolio id
+  const [cloneSymbol, setCloneSymbol] = useState("NIFTY");
+  const [cloneName, setCloneName] = useState("");
+
   const flat = useMemo(
     () =>
       portfolios.map((p) => ({
@@ -20,6 +35,26 @@ export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio,
     defaultDir: "asc",
   });
 
+  const openClone = (p) => {
+    setCloneFor(p._id);
+    setCloneSymbol(p._symbol || "NIFTY");
+    setCloneName(`${p._name} (clone)`);
+  };
+
+  const doClone = () => {
+    if (!cloneFor) return;
+    act(
+      () =>
+        api.clonePortfolio(cloneFor, {
+          symbol: cloneSymbol,
+          name: cloneName || undefined,
+          apply_group_defaults: true,
+        }),
+      `Cloned → ${cloneSymbol}`
+    );
+    setCloneFor(null);
+  };
+
   return (
     <div className="panel">
       <div className="panel-head">
@@ -36,6 +71,33 @@ export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio,
           shown={tq.rows.length}
           total={tq.total}
         />
+        {cloneFor && (
+          <div className="clone-bar">
+            <span className="pct-label">Clone to</span>
+            <select value={cloneSymbol} onChange={(e) => setCloneSymbol(e.target.value)}>
+              {(underlyings.length
+                ? underlyings
+                : [{ symbol: "NIFTY" }, { symbol: "BANKNIFTY" }, { symbol: "SENSEX" }]
+              ).map((u) => (
+                <option key={u.symbol} value={u.symbol}>
+                  {u.symbol}
+                </option>
+              ))}
+            </select>
+            <input
+              value={cloneName}
+              onChange={(e) => setCloneName(e.target.value)}
+              placeholder="New name"
+              style={{ minWidth: 180 }}
+            />
+            <button type="button" className="btn btn-primary" onClick={doClone}>
+              Create Clone
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={() => setCloneFor(null)}>
+              Cancel
+            </button>
+          </div>
+        )}
         <div className="table-wrap">
           <table className="dense-table">
             <thead>
@@ -66,9 +128,9 @@ export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio,
                   <td>
                     <span className={`badge ${p.status}`}>{p.status}</span>
                   </td>
-                  <td className="mono">{fmt(p.value_per_lot)}</td>
-                  <td className={`mono ${pnlClass(p.pnl)}`}>{fmt(p.pnl)}</td>
-                  <td className="mono">{fmt(p.delta, 3)}</td>
+                  <td className="mono tabular">{fmt(p.value_per_lot)}</td>
+                  <td className={`mono tabular ${pnlClass(p.pnl)}`}>{fmt(p.pnl)}</td>
+                  <td className="mono tabular">{fmt(p.delta, 3)}</td>
                   <td>{p._tag}</td>
                   <td>
                     <div className="actions-row">
@@ -78,6 +140,13 @@ export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio,
                         onClick={() => act(() => api.execute(p._id), "Executed")}
                       >
                         ▶
+                      </button>
+                      <button
+                        className="btn"
+                        title="Clone to another index/script"
+                        onClick={() => openClone(p)}
+                      >
+                        Clone
                       </button>
                       <button
                         className="btn btn-danger"
@@ -114,27 +183,43 @@ export function PortfoliosPanel({ portfolios, fmt, pnlClass, act, loadPortfolio,
 }
 
 export function OrdersPanel({ orders, fmt, act, api }) {
-  const flat = orders.map((o) => ({
-    ...o,
-    _time: o.placed_at ? new Date(o.placed_at).getTime() : 0,
-  }));
+  const [page, setPage] = useState(0);
+  const flat = useMemo(
+    () =>
+      orders.map((o) => ({
+        ...o,
+        _time: o.placed_at ? new Date(o.placed_at).getTime() : 0,
+      })),
+    [orders]
+  );
   const tq = useTableQuery(flat, {
     searchKeys: ["portfolio_name", "trading_symbol", "transaction", "status"],
     defaultSort: "_time",
     defaultDir: "desc",
   });
 
+  useEffect(() => {
+    setPage(0);
+  }, [tq.q, tq.sortKey, tq.sortDir, orders.length]);
+
+  const pageCount = Math.max(1, Math.ceil(tq.rows.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageRows = tq.rows.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
+
   return (
     <div className="panel">
       <div className="panel-head">
         <h2>Order Book</h2>
+        <span className="muted mono">
+          newest first · {PAGE_SIZE}/page
+        </span>
       </div>
       <div className="panel-body">
         <TableToolbar
           q={tq.q}
           setQ={tq.setQ}
           placeholder="Filter portfolio / symbol / status…"
-          shown={tq.rows.length}
+          shown={pageRows.length}
           total={tq.total}
         />
         <div className="table-wrap">
@@ -152,9 +237,9 @@ export function OrdersPanel({ orders, fmt, act, api }) {
               </tr>
             </thead>
             <tbody>
-              {tq.rows.map((o) => (
+              {pageRows.map((o) => (
                 <tr key={o.id}>
-                  <td className="mono">
+                  <td className="mono tabular">
                     {o.placed_at ? new Date(o.placed_at).toLocaleTimeString() : "—"}
                   </td>
                   <td>{o.portfolio_name}</td>
@@ -162,10 +247,10 @@ export function OrdersPanel({ orders, fmt, act, api }) {
                   <td>
                     {o.transaction} {o.is_exit ? "(EXIT)" : ""}
                   </td>
-                  <td className="mono">
+                  <td className="mono tabular">
                     {o.filled_qty}/{o.qty}
                   </td>
-                  <td className="mono">{fmt(o.avg_price)}</td>
+                  <td className="mono tabular">{fmt(o.avg_price)}</td>
                   <td>
                     <span className={`badge ${o.status}`}>{o.status}</span>
                   </td>
@@ -194,24 +279,85 @@ export function OrdersPanel({ orders, fmt, act, api }) {
             </tbody>
           </table>
         </div>
+        {tq.rows.length > PAGE_SIZE && (
+          <div className="pager">
+            <button
+              type="button"
+              className="btn"
+              disabled={safePage <= 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              Prev
+            </button>
+            <span className="mono tabular">
+              {safePage + 1} / {pageCount}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={safePage >= pageCount - 1}
+              onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+            >
+              Next
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-export function TagsPanel({ tags, fmt, pnlClass, act, api }) {
+const DEFAULT_TAG_FIELDS = [
+  ["target_value", "Tgt %", "65%"],
+  ["sl_value", "SL %", "125%"],
+  ["product", "Product", "MIS"],
+  ["start_time", "Start", "09:20:00"],
+  ["sqoff_time", "SqOff", "15:25:00"],
+  ["default_lots", "Lots", "1"],
+];
+
+export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
   const tq = useTableQuery(tags, {
     searchKeys: ["name"],
     defaultSort: "name",
     defaultDir: "asc",
   });
+  const [edit, setEdit] = useState(null); // tag name
+  const [draft, setDraft] = useState({});
+
+  const startEdit = (t) => {
+    setEdit(t.name);
+    setDraft({ ...(t.defaults || {}) });
+  };
+
+  const saveDefaults = () => {
+    const tag = tags.find((t) => t.name === edit);
+    if (!tag) return;
+    const cleaned = {};
+    Object.entries(draft).forEach(([k, v]) => {
+      if (v === "" || v === null || v === undefined) return;
+      cleaned[k] = k === "default_lots" || k === "reexecute_count" ? Number(v) : v;
+    });
+    act(
+      async () => {
+        await api.saveTag({ ...tag, defaults: cleaned });
+        if (refresh) await refresh();
+      },
+      `Saved group defaults for ${edit}`
+    );
+    setEdit(null);
+  };
 
   return (
     <div className="panel">
       <div className="panel-head">
-        <h2>Strategy Tags</h2>
+        <h2>Strategy Tags · Group Defaults</h2>
       </div>
       <div className="panel-body">
+        <p className="hint" style={{ marginTop: 0 }}>
+          Set defaults once per strategy group — they cascade to every portfolio under that tag.
+          Use Apply to push onto existing inactive portfolios.
+        </p>
         <TableToolbar
           q={tq.q}
           setQ={tq.setQ}
@@ -227,36 +373,97 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api }) {
                 <SortTh label="Max Profit" colKey="max_profit" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
                 <SortTh label="Max Loss" colKey="max_loss" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
                 <SortTh label="PnL" colKey="pnl" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
+                <th>Group Defaults</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {tq.rows.map((t) => (
                 <tr key={t.name}>
-                  <td>{t.name}</td>
-                  <td className="mono">{fmt(t.max_profit)}</td>
-                  <td className="mono">{fmt(t.max_loss)}</td>
-                  <td className={`mono ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
                   <td>
-                    <button
-                      className="btn btn-danger"
-                      onClick={() =>
-                        act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
-                      }
-                    >
-                      Strategy SqOff
-                    </button>
+                    <strong>{t.name}</strong>
+                  </td>
+                  <td className="mono tabular">{fmt(t.max_profit)}</td>
+                  <td className="mono tabular">{fmt(t.max_loss)}</td>
+                  <td className={`mono tabular ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
+                  <td className="mono" style={{ whiteSpace: "normal", maxWidth: 280 }}>
+                    {t.defaults?.target_value || "—"} / {t.defaults?.sl_value || "—"} ·{" "}
+                    {t.defaults?.product || "—"} · lots {t.defaults?.default_lots ?? "—"}
+                  </td>
+                  <td>
+                    <div className="actions-row">
+                      <button className="btn" onClick={() => startEdit(t)}>
+                        Edit Defaults
+                      </button>
+                      <button
+                        className="btn btn-primary"
+                        onClick={() =>
+                          act(() => api.applyTagDefaults(t.name), `Applied ${t.name} defaults`)
+                        }
+                      >
+                        Apply → All
+                      </button>
+                      <button
+                        className="btn btn-danger"
+                        onClick={() =>
+                          act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
+                        }
+                      >
+                        SqOff
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
               {tq.total === 0 && (
                 <tr>
-                  <td colSpan={5}>No strategy tags.</td>
+                  <td colSpan={6}>No strategy tags.</td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+        {edit && (
+          <div className="group-defaults-editor">
+            <h3>Defaults for {edit}</h3>
+            <div className="grid-form">
+              {DEFAULT_TAG_FIELDS.map(([key, label, ph]) => (
+                <div className="field" key={key}>
+                  <label>{label}</label>
+                  <input
+                    placeholder={ph}
+                    value={draft[key] ?? ""}
+                    onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))}
+                  />
+                </div>
+              ))}
+              <div className="field">
+                <label>On Target</label>
+                <input
+                  placeholder="SqOff"
+                  value={draft.on_target ?? ""}
+                  onChange={(e) => setDraft((d) => ({ ...d, on_target: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label>On SL</label>
+                <input
+                  placeholder="SqOff"
+                  value={draft.on_sl ?? ""}
+                  onChange={(e) => setDraft((d) => ({ ...d, on_sl: e.target.value }))}
+                />
+              </div>
+            </div>
+            <div className="actions-row" style={{ marginTop: 10 }}>
+              <button type="button" className="btn btn-primary" onClick={saveDefaults}>
+                Save Group Defaults
+              </button>
+              <button type="button" className="btn" onClick={() => setEdit(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

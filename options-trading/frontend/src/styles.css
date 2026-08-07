@@ -166,7 +166,6 @@ button {
   gap: 6px;
   margin-bottom: 16px;
   flex-wrap: wrap;
-  animation: rise 0.7s ease both;
 }
 
 .tab {
@@ -193,7 +192,7 @@ button {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   backdrop-filter: blur(10px);
-  animation: rise 0.75s ease both;
+  
 }
 
 .panel-head {
@@ -744,4 +743,95 @@ th.sorted {
 .hint {
   font-size: 0.78rem;
   color: var(--muted);
+}
+
+
+/* —— Anti-wobble / snappy terminal —— */
+.tabular, .mono.tabular, .pill.tabular strong {
+  font-variant-numeric: tabular-nums;
+}
+.conn-pill {
+  min-width: 168px;
+}
+.pill-margin {
+  min-width: 140px;
+}
+.msg-slot {
+  min-height: 0;
+  margin-bottom: 0;
+  transition: none;
+}
+.msg-slot.has-msg {
+  min-height: 42px;
+  margin-bottom: 8px;
+}
+.msg-slot .msg {
+  margin-bottom: 0;
+}
+.ticker {
+  grid-template-columns: repeat(6, minmax(140px, 1fr));
+}
+.tick .px {
+  font-variant-numeric: tabular-nums;
+  min-width: 6ch;
+}
+.master-bar, .clone-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(15, 107, 76, 0.05);
+}
+.pct-chip.active {
+  background: var(--ink);
+  color: #fffdf8;
+  border-color: var(--ink);
+}
+.pct-chip.roll.active {
+  background: var(--nse);
+  border-color: var(--nse);
+  color: #fff;
+}
+.roll-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(11, 95, 255, 0.35);
+  background: rgba(11, 95, 255, 0.06);
+  font-size: 0.85rem;
+}
+.roll-hint {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+}
+.group-defaults-editor {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-solid);
+}
+.group-defaults-editor h3 {
+  margin: 0 0 10px;
+  font-size: 1rem;
+}
+@media (max-width: 1100px) {
+  .ticker {
+    grid-template-columns: repeat(3, minmax(140px, 1fr));
+  }
 }

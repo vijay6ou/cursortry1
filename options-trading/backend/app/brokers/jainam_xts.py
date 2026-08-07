@@ -766,7 +766,19 @@ class JainamBroker:
             book = self.client.get_order_book()
             live: list[Order] = []
             for row in book:
-                oid = str(row.get("AppOrderID") or row.get("appOrderID") or "")
+                oid = str(
+                    row.get("AppOrderID")
+                    or row.get("appOrderID")
+                    or row.get("OrderID")
+                    or ""
+                ).strip()
+                if not oid:
+                    # Deterministic fallback — avoid uuid churn every poll
+                    oid = (
+                        f"{row.get('TradingSymbol','')}-"
+                        f"{row.get('OrderUniqueIdentifier') or row.get('ExchangeOrderID') or ''}-"
+                        f"{row.get('OrderGeneratedDateTime') or row.get('ExchangeTransactTime') or ''}"
+                    ).strip("-") or "unknown"
                 side = (row.get("OrderSide") or row.get("TransactionType") or "BUY").upper()
                 status_raw = (row.get("OrderStatus") or "").upper()
                 st = OrderStatus.OPEN
@@ -778,9 +790,15 @@ class JainamBroker:
                     st = OrderStatus.CANCELLED
                 elif "PARTIAL" in status_raw:
                     st = OrderStatus.PARTIAL
+                placed = self._parse_broker_time(
+                    row.get("ExchangeTransactTime")
+                    or row.get("OrderGeneratedDateTime")
+                    or row.get("LastUpdateDateTime")
+                    or row.get("OrderDateTime")
+                )
                 live.append(
                     Order(
-                        id=oid or uuid4().hex[:12],
+                        id=oid,
                         portfolio_id=portfolio_id or "",
                         portfolio_name=row.get("TradingSymbol") or "",
                         leg_id=0,
@@ -801,6 +819,8 @@ class JainamBroker:
                         avg_price=float(row.get("OrderAverageTradedPrice") or 0),
                         status=st,
                         message=status_raw,
+                        placed_at=placed,
+                        updated_at=placed,
                     )
                 )
             if portfolio_id:
@@ -813,6 +833,36 @@ class JainamBroker:
             if portfolio_id:
                 orders = [o for o in orders if o.portfolio_id == portfolio_id]
             return orders
+
+    @staticmethod
+    def _parse_broker_time(raw) -> datetime:
+        if raw is None or raw == "":
+            return datetime.utcnow()
+        if isinstance(raw, datetime):
+            return raw
+        s = str(raw).strip()
+        for fmt in (
+            "%d-%b-%Y %H:%M:%S",
+            "%d-%m-%Y %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+            "%d/%m/%Y %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%d-%b-%Y %H:%M:%S.%f",
+        ):
+            try:
+                return datetime.strptime(s[:26], fmt)
+            except ValueError:
+                continue
+        try:
+            # epoch ms / s
+            n = float(s)
+            if n > 1e12:
+                n /= 1000.0
+            if n > 1e9:
+                return datetime.utcfromtimestamp(n)
+        except Exception:
+            pass
+        return datetime.utcnow()
 
     def list_positions(self, portfolio_id: str | None = None) -> list[Position]:
         try:
@@ -858,15 +908,19 @@ class JainamBroker:
                     iid = None
                 if iid:
                     self.register_instrument(tsym, iid)
+                exch = Exchange.NSEFO if "NSE" in seg else Exchange.BSEFO
+                product = Product.MIS if row.get("ProductType") == "MIS" else Product.NRML
+                stable_id = f"{exch.value}:{iid or tsym}:{product.value}"
                 out.append(
                     Position(
+                        id=stable_id,
                         portfolio_id=portfolio_id or "LIVE",
                         portfolio_name=tsym,
                         leg_id=0,
-                        exchange=Exchange.NSEFO if "NSE" in seg else Exchange.BSEFO,
+                        exchange=exch,
                         trading_symbol=tsym,
                         option_type=opt,
-                        product=Product.MIS if row.get("ProductType") == "MIS" else Product.NRML,
+                        product=product,
                         transaction=txn,
                         qty=abs(qty),
                         avg_price=avg,
@@ -988,11 +1042,10 @@ class JainamBroker:
             "side": side,
         }
 
-    def roll_live_position(
+    def compute_roll_plan(
         self,
         *,
         trading_symbol: str,
-        exchange_instrument_id: int | None = None,
         value: str = "100%",
         option_type: str | None = None,
         strike: float | None = None,
@@ -1000,8 +1053,9 @@ class JainamBroker:
         roll_mode: str = "next_expiry",
         steps: int = 1,
     ) -> dict:
-        """Roll: next expiry, or move strike closer/farther from ATM (same expiry)."""
+        """Compute roll target strike/expiry/qty without placing orders."""
         from datetime import date as date_cls
+        import re
 
         from app.market.instruments import UNDERLYINGS
         from app.market.live_feed import live_market
@@ -1012,8 +1066,6 @@ class JainamBroker:
         pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
         if not pos:
             raise JainamAPIError(f"No open position for {trading_symbol}")
-
-        import re
 
         m = re.match(
             r"^([A-Z0-9]+)\s+(\d{1,2}[A-Z]{3}\d{4})\s+(CE|PE)\s+(\d+(?:\.\d+)?)$",
@@ -1036,17 +1088,24 @@ class JainamBroker:
         if strike is None:
             raise JainamAPIError("Strike required to roll")
         if not live_instruments.loaded:
-            live_instruments.load()
+            try:
+                live_instruments.load()
+            except Exception:
+                pass
 
         mode = (roll_mode or "next_expiry").lower().strip()
-        steps = max(1, int(steps or 1))
+        steps = max(1, min(5, int(steps or 1)))
         meta = UNDERLYINGS.get(underlying, {})
         step = float(meta.get("strike_step") or 50)
+        spot = None
+        try:
+            spot = live_market.get_spot(underlying)
+        except Exception:
+            spot = None
+        atm = atm_strike(spot, step) if spot else None
 
         if mode == "next_expiry":
-            exps = live_instruments.expiries(underlying)
-            if not exps:
-                raise JainamAPIError(f"No expiries for {underlying}")
+            exps = live_instruments.expiries(underlying) if live_instruments.loaded else []
             next_exps = [e for e in exps if cur_exp is None or e > cur_exp]
             if not next_exps:
                 raise JainamAPIError("No later expiry available to roll into")
@@ -1055,32 +1114,106 @@ class JainamBroker:
         else:
             if cur_exp is None:
                 raise JainamAPIError("Current expiry required for ATM roll")
+            if spot is None:
+                raise JainamAPIError(f"No spot for {underlying} to compute ATM roll")
             target_exp = cur_exp
-            spot = live_market.get_spot(underlying)
-            atm = atm_strike(spot, step)
             cur = float(strike)
-            # direction toward (+) or away (-) from ATM
             if abs(cur - atm) < step * 0.25:
-                # already ATM — closer stays ATM; farther moves OTM for the option type
                 delta = 0 if mode == "closer_atm" else steps * step
                 if option_type == "CE":
-                    target_strike = atm + delta  # farther = higher CE strike
+                    target_strike = atm + delta
                 else:
-                    target_strike = atm - delta  # farther = lower PE strike
+                    target_strike = atm - delta
             elif cur > atm:
-                # OTM CE or ITM PE side
-                if mode == "closer_atm":
-                    target_strike = cur - steps * step
-                else:
-                    target_strike = cur + steps * step
+                target_strike = cur - steps * step if mode == "closer_atm" else cur + steps * step
             else:
-                if mode == "closer_atm":
-                    target_strike = cur + steps * step
-                else:
-                    target_strike = cur - steps * step
+                target_strike = cur + steps * step if mode == "closer_atm" else cur - steps * step
             target_strike = round_to_strike(target_strike, step)
             if target_strike == cur and mode == "closer_atm":
                 target_strike = atm
+
+        # qty from value percent / lots
+        abs_qty = abs(int(pos.qty))
+        v = (value or "100%").strip()
+        if v.endswith("%"):
+            pct = float(v[:-1] or 100)
+            qty = max(1, int(round(abs_qty * pct / 100.0))) if abs_qty else 0
+            if pct >= 100:
+                qty = abs_qty
+        else:
+            qty = max(1, int(float(v)))
+            qty = min(qty, abs_qty) if abs_qty else qty
+
+        from_sym = trading_symbol
+        to_sym = (
+            f"{underlying} {target_exp.strftime('%d%b%Y').upper()} {option_type} {int(target_strike)}"
+        )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "from_symbol": from_sym,
+            "to_symbol": to_sym,
+            "from_strike": float(strike),
+            "to_strike": float(target_strike),
+            "from_expiry": cur_exp.isoformat() if cur_exp else None,
+            "to_expiry": target_exp.isoformat(),
+            "option_type": option_type,
+            "underlying": underlying,
+            "spot": spot,
+            "atm": atm,
+            "strike_step": step,
+            "steps": steps,
+            "roll_mode": mode,
+            "qty": qty,
+            "position_qty": abs_qty,
+            "value": value,
+            "summary": (
+                f"Roll {qty} qty · {from_sym} → {to_sym} "
+                f"({mode}, {steps} step{'s' if steps != 1 else ''})"
+            ),
+        }
+
+    def roll_live_position(
+        self,
+        *,
+        trading_symbol: str,
+        exchange_instrument_id: int | None = None,
+        value: str = "100%",
+        option_type: str | None = None,
+        strike: float | None = None,
+        expiry: str | None = None,
+        roll_mode: str = "next_expiry",
+        steps: int = 1,
+        dry_run: bool = False,
+    ) -> dict:
+        """Roll: next expiry, or move strike closer/farther from ATM (same expiry)."""
+        from datetime import date as date_cls
+
+        from app.market.live_instruments import live_instruments
+
+        plan = self.compute_roll_plan(
+            trading_symbol=trading_symbol,
+            value=value,
+            option_type=option_type,
+            strike=strike,
+            expiry=expiry,
+            roll_mode=roll_mode,
+            steps=steps,
+        )
+        if dry_run:
+            return plan
+
+        positions = self.list_positions()
+        pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
+        if not pos:
+            raise JainamAPIError(f"No open position for {trading_symbol}")
+
+        mode = plan["roll_mode"]
+        target_strike = plan["to_strike"]
+        target_exp = date_cls.fromisoformat(plan["to_expiry"])
+        option_type = plan["option_type"]
+        underlying = plan["underlying"]
+        qty = int(plan["qty"])
 
         # Exit current
         exit_res = self.adjust_live_position(
@@ -1092,10 +1225,12 @@ class JainamBroker:
             transaction=pos.transaction.value,
             product=pos.product.value,
         )
-        qty = int(exit_res.get("qty") or 0)
+        qty = int(exit_res.get("qty") or qty)
         if qty <= 0:
             raise JainamAPIError("Roll exit qty is 0")
 
+        if not live_instruments.loaded:
+            live_instruments.load()
         series = "OPTIDX" if pos.exchange == Exchange.NSEFO else "IO"
         resolved = self.client.resolve_option(
             symbol=underlying,
@@ -1114,7 +1249,7 @@ class JainamBroker:
         new_sym = (
             info.get("DisplayName")
             or info.get("Description")
-            or f"{underlying} {target_exp.strftime('%d%b%Y').upper()} {option_type} {int(target_strike)}"
+            or plan["to_symbol"]
         )
         self.register_instrument(new_sym, new_iid)
         entry = Order(
@@ -1140,6 +1275,7 @@ class JainamBroker:
             "strike": target_strike,
             "roll_mode": mode,
             "qty": qty,
+            "plan": plan,
         }
 
 
