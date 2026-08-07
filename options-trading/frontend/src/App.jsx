@@ -469,6 +469,9 @@ export default function App() {
       </div>
 
       {(msg || err) && <div className={`msg ${err ? "error" : ""}`}>{err || msg}</div>}
+      {broker?.warning && (
+        <div className={`msg ${broker.login_required ? "error" : ""}`}>{broker.warning}</div>
+      )}
 
       <nav className="tabs">
         {[

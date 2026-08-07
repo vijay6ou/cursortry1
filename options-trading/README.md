@@ -30,21 +30,29 @@ Required env vars:
 
 **Never commit `.env`.** LIVE mode places **real orders with real money**.
 
-## Run
+## Run (Simulator by default)
 
 ```bash
+# one-time deps
+pip install -r options-trading/backend/requirements.txt
+cd options-trading/frontend && npm install && cd ../..
+
 cd options-trading
 ./start.sh
 # UI  http://127.0.0.1:5173
 # API http://127.0.0.1:8000/docs
 ```
 
+Without Jainam keys (or when login fails with “Data Not found”), keep `TRADING_MODE=SIM`. The UI and strategy engine work fully on the simulator.
+
 ### LIVE flow in UI
 
-1. Set keys in `.env` and restart backend
+1. Put **SMPC-activated** Interactive + Market keys in `.env`, set `TRADING_MODE=LIVE`, restart backend
 2. Click **Go LIVE + Login** (requires confirm phrase)
 3. Build/save portfolio → **Execute LIVE**
 4. Monitor Order Book / Positions from Jainam
+
+If Jainam rejects keys, the app stays usable with a simulator market feed and blocks live orders until login succeeds.
 
 Confirm phrase: `I_UNDERSTAND_LIVE_ORDERS`
 

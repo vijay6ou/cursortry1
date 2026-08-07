@@ -42,6 +42,35 @@ class Runtime:
         reload_settings()
         self.refresh(force=True)
         if self.mode == "LIVE":
+            # Attempt Jainam login; if broker rejects keys, keep LIVE config
+            # but fall back market feed to simulator so the UI remains usable.
+            try:
+                from app.brokers.jainam_xts import JainamAPIError, jainam_client
+
+                if not jainam_client.interactive_logged_in or not jainam_client.market_logged_in:
+                    try:
+                        jainam_client.login_all()
+                        logger.info("Jainam LIVE login successful")
+                    except JainamAPIError as exc:
+                        logger.error(
+                            "Jainam LIVE login failed (%s). "
+                            "Orders blocked until login works; using simulator market feed.",
+                            exc,
+                        )
+                        self.market = sim_feed_mod.market_data
+                        sim_feed_mod.market_data.start()
+                        try:
+                            live_market.stop()
+                        except Exception:
+                            pass
+                        self._started = True
+                        return
+            except Exception as exc:
+                logger.error("LIVE startup error: %s", exc)
+                self.market = sim_feed_mod.market_data
+                sim_feed_mod.market_data.start()
+                self._started = True
+                return
             try:
                 sim_feed_mod.market_data.stop()
             except Exception:
@@ -81,11 +110,20 @@ def broker_status() -> dict:
         ),
     }
     if settings.is_live:
-        status["jainam"] = jainam_client.status()
+        jstatus = jainam_client.status()
+        status["jainam"] = jstatus
+        if not jstatus.get("interactive_logged_in"):
+            status["warning"] = (
+                "LIVE configured but Jainam login failed (Data Not found). "
+                "Fix/activate SMPC API keys, then click Go LIVE + Login. "
+                "Market quotes may use simulator until login succeeds."
+            )
+            status["login_required"] = True
     else:
         status["jainam"] = {
             "broker": "SIMULATOR",
             "interactive_logged_in": True,
             "market_logged_in": True,
         }
+        status["login_required"] = False
     return status
