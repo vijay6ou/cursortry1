@@ -600,6 +600,8 @@ def position_action(req: PositionActionRequest):
                     option_type=req.option_type,
                     strike=req.strike,
                     expiry=req.expiry,
+                    roll_mode=req.roll_mode or "next_expiry",
+                    steps=req.steps or 1,
                 )
             return jainam_broker.adjust_live_position(
                 trading_symbol=req.trading_symbol,

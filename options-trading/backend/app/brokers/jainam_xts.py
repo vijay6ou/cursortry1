@@ -997,18 +997,22 @@ class JainamBroker:
         option_type: str | None = None,
         strike: float | None = None,
         expiry: str | None = None,
+        roll_mode: str = "next_expiry",
+        steps: int = 1,
     ) -> dict:
-        """Exit current contract and open same structure on the next available expiry."""
+        """Roll: next expiry, or move strike closer/farther from ATM (same expiry)."""
         from datetime import date as date_cls
 
+        from app.market.instruments import UNDERLYINGS
+        from app.market.live_feed import live_market
         from app.market.live_instruments import live_instruments
+        from app.market.greeks import atm_strike, round_to_strike
 
         positions = self.list_positions()
         pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
         if not pos:
             raise JainamAPIError(f"No open position for {trading_symbol}")
 
-        # Parse symbol like "NIFTY 11AUG2026 CE 25200"
         import re
 
         m = re.match(
@@ -1029,17 +1033,54 @@ class JainamBroker:
             strike = strike if strike is not None else pos.strike
             cur_exp = date_cls.fromisoformat(expiry) if expiry else pos.expiry
 
-        if not live_instruments.loaded:
-            live_instruments.load()
-        exps = live_instruments.expiries(underlying)
-        if not exps:
-            raise JainamAPIError(f"No expiries for {underlying}")
-        next_exps = [e for e in exps if cur_exp is None or e > cur_exp]
-        if not next_exps:
-            raise JainamAPIError("No later expiry available to roll into")
-        target_exp = next_exps[0]
         if strike is None:
             raise JainamAPIError("Strike required to roll")
+        if not live_instruments.loaded:
+            live_instruments.load()
+
+        mode = (roll_mode or "next_expiry").lower().strip()
+        steps = max(1, int(steps or 1))
+        meta = UNDERLYINGS.get(underlying, {})
+        step = float(meta.get("strike_step") or 50)
+
+        if mode == "next_expiry":
+            exps = live_instruments.expiries(underlying)
+            if not exps:
+                raise JainamAPIError(f"No expiries for {underlying}")
+            next_exps = [e for e in exps if cur_exp is None or e > cur_exp]
+            if not next_exps:
+                raise JainamAPIError("No later expiry available to roll into")
+            target_exp = next_exps[0]
+            target_strike = float(strike)
+        else:
+            if cur_exp is None:
+                raise JainamAPIError("Current expiry required for ATM roll")
+            target_exp = cur_exp
+            spot = live_market.get_spot(underlying)
+            atm = atm_strike(spot, step)
+            cur = float(strike)
+            # direction toward (+) or away (-) from ATM
+            if abs(cur - atm) < step * 0.25:
+                # already ATM — closer stays ATM; farther moves OTM for the option type
+                delta = 0 if mode == "closer_atm" else steps * step
+                if option_type == "CE":
+                    target_strike = atm + delta  # farther = higher CE strike
+                else:
+                    target_strike = atm - delta  # farther = lower PE strike
+            elif cur > atm:
+                # OTM CE or ITM PE side
+                if mode == "closer_atm":
+                    target_strike = cur - steps * step
+                else:
+                    target_strike = cur + steps * step
+            else:
+                if mode == "closer_atm":
+                    target_strike = cur + steps * step
+                else:
+                    target_strike = cur - steps * step
+            target_strike = round_to_strike(target_strike, step)
+            if target_strike == cur and mode == "closer_atm":
+                target_strike = atm
 
         # Exit current
         exit_res = self.adjust_live_position(
@@ -1055,26 +1096,25 @@ class JainamBroker:
         if qty <= 0:
             raise JainamAPIError("Roll exit qty is 0")
 
-        # Resolve next contract
         series = "OPTIDX" if pos.exchange == Exchange.NSEFO else "IO"
         resolved = self.client.resolve_option(
             symbol=underlying,
             expiry_date=target_exp.strftime("%d%b%Y"),
             option_type=option_type,
-            strike_price=int(strike),
+            strike_price=int(target_strike),
             exchange_segment=pos.exchange.value,
             series=series,
         )
         if not resolved:
             raise JainamAPIError(
-                f"Could not resolve {underlying} {target_exp} {option_type} {strike}"
+                f"Could not resolve {underlying} {target_exp} {option_type} {int(target_strike)}"
             )
         info = resolved[0]
         new_iid = int(info.get("ExchangeInstrumentID") or info.get("exchangeInstrumentID"))
         new_sym = (
             info.get("DisplayName")
             or info.get("Description")
-            or f"{underlying} {target_exp.strftime('%d%b%Y').upper()} {option_type} {int(strike)}"
+            or f"{underlying} {target_exp.strftime('%d%b%Y').upper()} {option_type} {int(target_strike)}"
         )
         self.register_instrument(new_sym, new_iid)
         entry = Order(
@@ -1097,6 +1137,8 @@ class JainamBroker:
             "entry": placed.model_dump(mode="json"),
             "rolled_to": new_sym,
             "expiry": target_exp.isoformat(),
+            "strike": target_strike,
+            "roll_mode": mode,
             "qty": qty,
         }
 

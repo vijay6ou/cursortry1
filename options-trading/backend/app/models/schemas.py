@@ -500,6 +500,9 @@ class PositionActionRequest(BaseModel):
     option_type: Optional[str] = None
     strike: Optional[float] = None
     expiry: Optional[str] = None  # ISO date of current leg
+    # next_expiry | closer_atm | farther_atm
+    roll_mode: Optional[str] = "next_expiry"
+    steps: int = 1  # strike steps toward/away from ATM
     confirm: Optional[str] = None  # required for LIVE
 
 

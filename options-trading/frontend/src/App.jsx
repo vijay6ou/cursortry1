@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api/client";
+import LegsDenseGrid from "./components/LegsDenseGrid";
+import PositionsPanel from "./components/PositionsPanel";
+import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
+import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
 
 const emptyLeg = (id = 1) => ({
   id,
@@ -411,6 +415,12 @@ export default function App() {
   };
 
   const totalPnl = positions.reduce((s, p) => s + (p.pnl || 0), 0);
+  const spotU = underlyings.find((u) => u.symbol === config.symbol);
+  const valuePerLot = selected?.value_per_lot ?? null;
+  const valueAllLots =
+    selected?.value_all_lots ??
+    (valuePerLot != null ? valuePerLot * (config.default_lots || 1) : null);
+  const receivePremium = selected?.receive_premium ?? null;
   const connState = conn?.connection_state || conn?.connection?.state || (broker?.is_live ? "…" : "SIM");
   const connDetail = conn?.connection?.detail || broker?.warning || "";
   const connClass =
@@ -422,8 +432,11 @@ export default function App() {
           ? "conn-degraded"
           : "conn-dead";
 
-  const runPosAction = async (p, action, valueOverride) => {
-    const value = valueOverride || posDraft[p.trading_symbol]?.value || (action === "squareoff" ? "100%" : "1");
+  const runPosAction = async (p, action, valueOverride, extra = {}) => {
+    const value =
+      valueOverride ||
+      posDraft[p.trading_symbol]?.value ||
+      (action === "squareoff" || action === "roll" ? "100%" : "1");
     await act(async () => {
       const body = {
         action,
@@ -438,10 +451,12 @@ export default function App() {
         option_type: p.option_type,
         strike: p.strike,
         expiry: p.expiry,
+        roll_mode: extra.roll_mode || "next_expiry",
+        steps: extra.steps || 1,
       };
       if (broker?.is_live) body.confirm = LIVE_PHRASE;
       return api.positionAction(body);
-    }, `${action} ${p.trading_symbol}`);
+    }, `${action}${extra.roll_mode ? `:${extra.roll_mode}` : ""} ${p.trading_symbol}`);
     await refresh();
   };
 
@@ -600,7 +615,7 @@ export default function App() {
         <div className="grid-2">
           <div className="panel">
             <div className="panel-head">
-              <h2>Default Portfolio Settings</h2>
+              <h2>Options Portfolio Execution</h2>
               <div className="actions-row">
                 <button className="btn" disabled={busy} onClick={() => setConfig(defaultConfig())}>
                   New
@@ -608,6 +623,30 @@ export default function App() {
                 <button className="btn btn-primary" disabled={busy} onClick={savePortfolio}>
                   Save Portfolio
                 </button>
+              </div>
+            </div>
+            <div className="stoxxo-metrics">
+              <div className="metric">
+                <span className="metric-lbl">Index</span>
+                <span className="metric-val mono">
+                  {config.symbol}: {fmt(spotU?.spot)}
+                </span>
+              </div>
+              <div className="metric">
+                <span className="metric-lbl">Lot Size</span>
+                <span className="metric-val mono">{spotU?.lot_size ?? "—"}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-lbl">Receive Premium</span>
+                <span className="metric-val mono">{fmt(receivePremium)}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-lbl">VALUE ALL LOTS</span>
+                <span className={`metric-val mono ${pnlClass(valueAllLots)}`}>{fmt(valueAllLots)}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-lbl">VALUE PER LOT</span>
+                <span className={`metric-val mono ${pnlClass(valuePerLot)}`}>{fmt(valuePerLot)}</span>
               </div>
             </div>
             <div className="panel-body stack">
@@ -744,10 +783,10 @@ export default function App() {
               <div className="drawer-tabs">
                 {[
                   ["legs", "Legs"],
-                  ["entry", "Entry / Timing"],
-                  ["target", "Combined Tgt / SL"],
-                  ["extra", "Extra / Range / Hedge"],
-                  ["other", "Other Settings"],
+                  ["entry", "Execution Parameters"],
+                  ["target", "Target / Stoploss"],
+                  ["extra", "Range / Hedge / Extra"],
+                  ["other", "Other / ReExecute / Monitoring"],
                 ].map(([id, label]) => (
                   <button
                     key={id}
@@ -761,280 +800,13 @@ export default function App() {
 
               {editorTab === "legs" && (
                 <div>
-                  <div className="actions-row" style={{ marginBottom: 10 }}>
-                    <button className="btn" onClick={addLeg}>
-                      Add Leg
-                    </button>
-                  </div>
-                  {config.legs.map((leg, idx) => (
-                    <div key={idx} style={{ marginBottom: 12 }}>
-                      <div className="leg-row">
-                        <span className="mono">#{leg.id}</span>
-                        <label className="field checkbox" style={{ display: "flex" }}>
-                          <input
-                            type="checkbox"
-                            checked={leg.idle}
-                            onChange={(e) => updateLeg(idx, "idle", e.target.checked)}
-                          />{" "}
-                          Idle
-                        </label>
-                        <select
-                          value={leg.transaction}
-                          onChange={(e) => updateLeg(idx, "transaction", e.target.value)}
-                        >
-                          <option>BUY</option>
-                          <option>SELL</option>
-                        </select>
-                        <select
-                          value={leg.option_type}
-                          onChange={(e) => updateLeg(idx, "option_type", e.target.value)}
-                        >
-                          <option>CE</option>
-                          <option>PE</option>
-                          <option>FUT</option>
-                        </select>
-                        <input
-                          type="number"
-                          min={1}
-                          value={leg.lots}
-                          onChange={(e) => updateLeg(idx, "lots", Number(e.target.value))}
-                        />
-                        <select
-                          value={leg.relative_strike || "ATM"}
-                          onChange={(e) => updateLeg(idx, "relative_strike", e.target.value)}
-                        >
-                          {(enums?.relative_strikes || []).map((s) => (
-                            <option key={s}>{s}</option>
-                          ))}
-                        </select>
-                        <input
-                          placeholder="W&T e.g. -1%"
-                          value={leg.wait_and_trade || ""}
-                          onChange={(e) => updateLeg(idx, "wait_and_trade", e.target.value || null)}
-                        />
-                        <button className="btn btn-ghost" onClick={() => removeLeg(idx)}>
-                          Remove
-                        </button>
-                      </div>
-                      <div className="grid-form" style={{ marginTop: 8 }}>
-                        <Field label="Target Type">
-                          <select
-                            value={leg.target_type}
-                            onChange={(e) => updateLeg(idx, "target_type", e.target.value)}
-                          >
-                            {(enums?.target_sl_types || []).map((s) => (
-                              <option key={s}>{s}</option>
-                            ))}
-                          </select>
-                        </Field>
-                        <Field label="Target Value">
-                          <input
-                            placeholder="2% or 5"
-                            value={leg.target_value || ""}
-                            onChange={(e) => updateLeg(idx, "target_value", e.target.value || null)}
-                          />
-                        </Field>
-                        <Field label="SL Type">
-                          <select
-                            value={leg.sl_type}
-                            onChange={(e) => updateLeg(idx, "sl_type", e.target.value)}
-                          >
-                            {(enums?.target_sl_types || []).map((s) => (
-                              <option key={s}>{s}</option>
-                            ))}
-                          </select>
-                        </Field>
-                        <Field label="SL Value">
-                          <input
-                            placeholder="10% or 20"
-                            value={leg.sl_value || ""}
-                            onChange={(e) => updateLeg(idx, "sl_value", e.target.value || null)}
-                          />
-                        </Field>
-                        <Field label="On Target">
-                          <select
-                            value={leg.on_target}
-                            onChange={(e) => updateLeg(idx, "on_target", e.target.value)}
-                          >
-                            {(enums?.on_actions || []).map((s) => (
-                              <option key={s}>{s}</option>
-                            ))}
-                          </select>
-                        </Field>
-                        <Field label="On SL">
-                          <select
-                            value={leg.on_sl}
-                            onChange={(e) => updateLeg(idx, "on_sl", e.target.value)}
-                          >
-                            {(enums?.on_actions || []).map((s) => (
-                              <option key={s}>{s}</option>
-                            ))}
-                          </select>
-                        </Field>
-                        {(leg.on_target === "SqOff_Leg" || leg.on_target === "Execute_Leg") && (
-                          <Field label="On Target → Leg #">
-                            <select
-                              value={leg.on_target_leg_id ?? ""}
-                              onChange={(e) =>
-                                updateLeg(
-                                  idx,
-                                  "on_target_leg_id",
-                                  e.target.value === "" ? null : Number(e.target.value)
-                                )
-                              }
-                            >
-                              <option value="">Select leg</option>
-                              {config.legs
-                                .filter((l) => l.id !== leg.id)
-                                .map((l) => (
-                                  <option key={l.id} value={l.id}>
-                                    #{l.id} {l.transaction} {l.option_type}{" "}
-                                    {l.idle ? "(idle)" : ""}
-                                  </option>
-                                ))}
-                            </select>
-                          </Field>
-                        )}
-                        {(leg.on_sl === "SqOff_Leg" || leg.on_sl === "Execute_Leg") && (
-                          <Field label="On SL → Leg #">
-                            <select
-                              value={leg.on_sl_leg_id ?? ""}
-                              onChange={(e) =>
-                                updateLeg(
-                                  idx,
-                                  "on_sl_leg_id",
-                                  e.target.value === "" ? null : Number(e.target.value)
-                                )
-                              }
-                            >
-                              <option value="">Select leg</option>
-                              {config.legs
-                                .filter((l) => l.id !== leg.id)
-                                .map((l) => (
-                                  <option key={l.id} value={l.id}>
-                                    #{l.id} {l.transaction} {l.option_type}{" "}
-                                    {l.idle ? "(idle)" : ""}
-                                  </option>
-                                ))}
-                            </select>
-                          </Field>
-                        )}
-                        {(leg.on_target === "SqOff_Other_Portfolio" ||
-                          leg.on_target === "Execute_Other_Portfolio") && (
-                          <Field label="On Target → Portfolio Name">
-                            <input
-                              placeholder="exact portfolio name"
-                              value={leg.target_portfolio_name || ""}
-                              onChange={(e) =>
-                                updateLeg(idx, "target_portfolio_name", e.target.value || null)
-                              }
-                            />
-                          </Field>
-                        )}
-                        {(leg.on_sl === "SqOff_Other_Portfolio" ||
-                          leg.on_sl === "Execute_Other_Portfolio") && (
-                          <Field label="On SL → Portfolio Name">
-                            <input
-                              placeholder="exact portfolio name"
-                              value={leg.sl_portfolio_name || ""}
-                              onChange={(e) =>
-                                updateLeg(idx, "sl_portfolio_name", e.target.value || null)
-                              }
-                            />
-                          </Field>
-                        )}
-                        {(leg.on_target === "ReEntry" ||
-                          leg.on_target === "ReExecuteLeg" ||
-                          leg.on_sl === "ReEntry" ||
-                          leg.on_sl === "ReExecuteLeg") && (
-                          <Field label="Max ReEntry / ReExec Count">
-                            <input
-                              type="number"
-                              min={1}
-                              placeholder="e.g. 3"
-                              value={leg.target_portfolio_name || ""}
-                              onChange={(e) =>
-                                updateLeg(idx, "target_portfolio_name", e.target.value || null)
-                              }
-                            />
-                          </Field>
-                        )}
-                        <Field label="Leg Start Time (idle delay)">
-                          <input
-                            placeholder="HH:MM:SS"
-                            value={leg.start_time || ""}
-                            onChange={(e) => updateLeg(idx, "start_time", e.target.value || null)}
-                          />
-                        </Field>
-                        <Field label="SL Wait (sec)">
-                          <input
-                            type="number"
-                            value={leg.sl_wait_seconds ?? ""}
-                            onChange={(e) =>
-                              updateLeg(
-                                idx,
-                                "sl_wait_seconds",
-                                e.target.value === "" ? null : Number(e.target.value)
-                              )
-                            }
-                          />
-                        </Field>
-                        <Field label="Profit Lock — If Reaches">
-                          <input
-                            type="number"
-                            placeholder="points"
-                            value={leg.profit_lock?.if_profit_reaches ?? ""}
-                            onChange={(e) =>
-                              updateLeg(idx, "profit_lock", {
-                                ...(leg.profit_lock || {}),
-                                if_profit_reaches:
-                                  e.target.value === "" ? null : Number(e.target.value),
-                              })
-                            }
-                          />
-                        </Field>
-                        <Field label="Profit Lock — Lock At">
-                          <input
-                            type="number"
-                            placeholder="min profit"
-                            value={leg.profit_lock?.lock_minimum_profit_at ?? ""}
-                            onChange={(e) =>
-                              updateLeg(idx, "profit_lock", {
-                                ...(leg.profit_lock || {}),
-                                lock_minimum_profit_at:
-                                  e.target.value === "" ? null : Number(e.target.value),
-                              })
-                            }
-                          />
-                        </Field>
-                        <Field label=" " className="checkbox">
-                          <label>
-                            <input
-                              type="checkbox"
-                              checked={!!leg.hedge_required}
-                              onChange={(e) => updateLeg(idx, "hedge_required", e.target.checked)}
-                            />
-                            Hedge Required
-                          </label>
-                        </Field>
-                        <Field label=" " className="checkbox">
-                          <label>
-                            <input
-                              type="checkbox"
-                              checked={!!leg.greek_selector?.enabled}
-                              onChange={(e) =>
-                                updateLeg(idx, "greek_selector", {
-                                  ...leg.greek_selector,
-                                  enabled: e.target.checked,
-                                })
-                              }
-                            />
-                            Greek / Premium Strike
-                          </label>
-                        </Field>
-                      </div>
-                    </div>
-                  ))}
+                  <LegsDenseGrid
+                    legs={config.legs}
+                    enums={enums}
+                    updateLeg={updateLeg}
+                    removeLeg={removeLeg}
+                    addLeg={addLeg}
+                  />
                   <div
                     className="msg"
                     style={{ marginTop: 12, background: "var(--accent-soft)" }}
@@ -1082,6 +854,45 @@ export default function App() {
                         <li>Move SL to Cost armed on sibling legs after one SL hit</li>
                       )}
                     </ul>
+                  </div>
+                  <div className="grid-form" style={{ marginTop: 10 }}>
+                    {config.legs.map((leg, idx) => {
+                      const needsTgtPort =
+                        leg.on_target === "SqOff_Other_Portfolio" ||
+                        leg.on_target === "Execute_Other_Portfolio" ||
+                        leg.on_target === "ReEntry" ||
+                        leg.on_target === "ReExecuteLeg";
+                      const needsSlPort =
+                        leg.on_sl === "SqOff_Other_Portfolio" ||
+                        leg.on_sl === "Execute_Other_Portfolio";
+                      if (!needsTgtPort && !needsSlPort) return null;
+                      return (
+                        <React.Fragment key={`adv-${leg.id}`}>
+                          {needsTgtPort && (
+                            <Field label={`#${leg.id} On Target → Portfolio / Count`}>
+                              <input
+                                placeholder="portfolio name or max count"
+                                value={leg.target_portfolio_name || ""}
+                                onChange={(e) =>
+                                  updateLeg(idx, "target_portfolio_name", e.target.value || null)
+                                }
+                              />
+                            </Field>
+                          )}
+                          {needsSlPort && (
+                            <Field label={`#${leg.id} On SL → Portfolio`}>
+                              <input
+                                placeholder="exact portfolio name"
+                                value={leg.sl_portfolio_name || ""}
+                                onChange={(e) =>
+                                  updateLeg(idx, "sl_portfolio_name", e.target.value || null)
+                                }
+                              />
+                            </Field>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1626,7 +1437,29 @@ export default function App() {
                         Reset
                       </button>
                     </div>
-                    <div className="actions-row">
+                    <div className="actions-row" style={{ alignItems: "center" }}>
+                      <span className="pct-label">Part</span>
+                      {PCT_CHIPS.map((pct) => (
+                        <button
+                          key={`pe-${pct}`}
+                          type="button"
+                          className="pct-chip"
+                          disabled={busy}
+                          onClick={() =>
+                            act(
+                              () =>
+                                api.part({
+                                  portfolio_id: selectedId,
+                                  value: pct,
+                                  action: "exit",
+                                }),
+                              `Part exit ${pct}`
+                            )
+                          }
+                        >
+                          Exit {pct}
+                        </button>
+                      ))}
                       <input
                         style={{ width: 90 }}
                         value={partValue}
@@ -1715,282 +1548,38 @@ export default function App() {
       )}
 
       {tab === "book" && (
-        <div className="panel">
-          <div className="panel-head">
-            <h2>Portfolios</h2>
-            <button className="btn" onClick={refresh}>
-              Refresh
-            </button>
-          </div>
-          <div className="panel-body">
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Symbol</th>
-                    <th>Exch</th>
-                    <th>Status</th>
-                    <th>Value/Lot</th>
-                    <th>PnL</th>
-                    <th>Delta</th>
-                    <th>Tag</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {portfolios.map((p) => (
-                    <tr key={p.config.id}>
-                      <td>
-                        <button className="btn btn-ghost" onClick={() => loadPortfolio(p)}>
-                          {p.config.name}
-                        </button>
-                      </td>
-                      <td>{p.config.symbol}</td>
-                      <td>
-                        <span className={`badge ${p.config.exchange}`}>{p.config.exchange}</span>
-                      </td>
-                      <td>
-                        <span className={`badge ${p.status}`}>{p.status}</span>
-                      </td>
-                      <td className="mono">{fmt(p.value_per_lot)}</td>
-                      <td className={`mono ${pnlClass(p.pnl)}`}>{fmt(p.pnl)}</td>
-                      <td className="mono">{fmt(p.delta, 3)}</td>
-                      <td>{p.config.strategy_tag}</td>
-                      <td>
-                        <div className="actions-row">
-                          <button className="btn" onClick={() => act(() => api.execute(p.config.id), "Executed")}>
-                            Play
-                          </button>
-                          <button
-                            className="btn btn-danger"
-                            onClick={() => act(() => api.squareOff(p.config.id), "SqOff")}
-                          >
-                            SqOff
-                          </button>
-                          <button
-                            className="btn btn-ghost"
-                            onClick={() =>
-                              act(() => api.deletePortfolio(p.config.id), "Deleted")
-                            }
-                          >
-                            Del
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {portfolios.length === 0 && (
-                    <tr>
-                      <td colSpan={9}>No portfolios yet — build one in Portfolio Builder.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <PortfoliosPanel
+          portfolios={portfolios}
+          fmt={fmt}
+          pnlClass={pnlClass}
+          act={act}
+          loadPortfolio={loadPortfolio}
+          refresh={refresh}
+          api={api}
+        />
       )}
 
       {tab === "orders" && (
-        <div className="panel">
-          <div className="panel-head">
-            <h2>Order Book</h2>
-          </div>
-          <div className="panel-body">
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Portfolio</th>
-                    <th>Symbol</th>
-                    <th>Side</th>
-                    <th>Qty</th>
-                    <th>Price</th>
-                    <th>Status</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {orders.map((o) => (
-                    <tr key={o.id}>
-                      <td className="mono">{new Date(o.placed_at).toLocaleTimeString()}</td>
-                      <td>{o.portfolio_name}</td>
-                      <td className="mono">{o.trading_symbol}</td>
-                      <td>
-                        {o.transaction} {o.is_exit ? "(EXIT)" : ""}
-                      </td>
-                      <td className="mono">{o.filled_qty}/{o.qty}</td>
-                      <td className="mono">{fmt(o.avg_price)}</td>
-                      <td>
-                        <span className={`badge ${o.status}`}>{o.status}</span>
-                      </td>
-                      <td>
-                        <div className="actions-row">
-                          <button className="btn" onClick={() => act(() => api.cancelOrder(o.id), "Cancelled")}>
-                            Cancel
-                          </button>
-                          <button className="btn" onClick={() => act(() => api.orderMarket(o.id), "To market")}>
-                            Mkt
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {orders.length === 0 && (
-                    <tr>
-                      <td colSpan={8}>No orders yet.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <OrdersPanel orders={orders} fmt={fmt} act={act} api={api} />
       )}
 
       {tab === "positions" && (
-        <div className="panel">
-          <div className="panel-head">
-            <h2>Positions</h2>
-            <span className={`mono ${pnlClass(totalPnl)}`}>Σ {fmt(totalPnl)}</span>
-          </div>
-          <div className="panel-body">
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th>Side</th>
-                    <th>Qty</th>
-                    <th>Avg</th>
-                    <th>LTP</th>
-                    <th>PnL</th>
-                    <th>Qty / %</th>
-                    <th>Quick Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {positions.map((p) => (
-                    <tr key={p.id || p.trading_symbol}>
-                      <td className="mono">{p.trading_symbol}</td>
-                      <td>
-                        {p.transaction} {p.option_type}
-                      </td>
-                      <td className="mono">{p.qty}</td>
-                      <td className="mono">{fmt(p.avg_price)}</td>
-                      <td className="mono">{fmt(p.ltp)}</td>
-                      <td className={`mono ${pnlClass(p.pnl)}`}>{fmt(p.pnl)}</td>
-                      <td>
-                        <input
-                          style={{ width: 72 }}
-                          placeholder="1 or 50%"
-                          value={posDraft[p.trading_symbol]?.value || ""}
-                          onChange={(e) =>
-                            setPosDraft((d) => ({
-                              ...d,
-                              [p.trading_symbol]: { value: e.target.value },
-                            }))
-                          }
-                        />
-                      </td>
-                      <td>
-                        <div className="actions-row" style={{ flexWrap: "wrap", gap: 4 }}>
-                          <button
-                            className="btn btn-ghost"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => runPosAction(p, "part_exit", posDraft[p.trading_symbol]?.value || "1")}
-                          >
-                            Exit
-                          </button>
-                          <button
-                            className="btn btn-ghost"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => runPosAction(p, "part_entry", posDraft[p.trading_symbol]?.value || "1")}
-                          >
-                            Add
-                          </button>
-                          <button
-                            className="btn btn-ghost"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => runPosAction(p, "part_exit", "50%")}
-                          >
-                            Exit 50%
-                          </button>
-                          <button
-                            className="btn btn-danger"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            onClick={() => runPosAction(p, "squareoff", "100%")}
-                          >
-                            SqOff
-                          </button>
-                          <button
-                            className="btn"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            disabled={!broker?.is_live || connState !== "LIVE"}
-                            title="Exit this expiry and open next expiry same strike"
-                            onClick={() => runPosAction(p, "roll", posDraft[p.trading_symbol]?.value || "100%")}
-                          >
-                            Roll
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {positions.length === 0 && (
-                    <tr>
-                      <td colSpan={8}>No open positions.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <PositionsPanel
+          positions={positions}
+          totalPnl={totalPnl}
+          fmt={fmt}
+          pnlClass={pnlClass}
+          runPosAction={runPosAction}
+          busy={busy}
+          brokerLive={!!broker?.is_live}
+          connLive={connState === "LIVE"}
+          posDraft={posDraft}
+          setPosDraft={setPosDraft}
+        />
       )}
 
       {tab === "strategies" && (
-        <div className="panel">
-          <div className="panel-head">
-            <h2>Strategy Tags</h2>
-          </div>
-          <div className="panel-body">
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Tag</th>
-                    <th>Max Profit</th>
-                    <th>Max Loss</th>
-                    <th>PnL</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tags.map((t) => (
-                    <tr key={t.name}>
-                      <td>{t.name}</td>
-                      <td className="mono">{fmt(t.max_profit)}</td>
-                      <td className="mono">{fmt(t.max_loss)}</td>
-                      <td className={`mono ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
-                      <td>
-                        <button
-                          className="btn btn-danger"
-                          onClick={() =>
-                            act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
-                          }
-                        >
-                          Strategy SqOff
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <TagsPanel tags={tags} fmt={fmt} pnlClass={pnlClass} act={act} api={api} />
       )}
 
       {tab === "chain" && <OptionChain underlyings={underlyings} />}
@@ -2026,8 +1615,18 @@ function OptionChain({ underlyings }) {
       if (!map.has(row.strike)) map.set(row.strike, { strike: row.strike });
       map.get(row.strike)[row.type] = row;
     }
-    return [...map.values()].sort((a, b) => a.strike - b.strike);
+    return [...map.values()].map((r) => ({
+      ...r,
+      ce_ltp: r.CE?.ltp,
+      pe_ltp: r.PE?.ltp,
+    }));
   }, [chain]);
+
+  const tq = useTableQuery(strikes, {
+    searchKeys: ["strike", "ce_ltp", "pe_ltp"],
+    defaultSort: "strike",
+    defaultDir: "asc",
+  });
 
   return (
     <div className="panel">
@@ -2048,25 +1647,54 @@ function OptionChain({ underlyings }) {
               </option>
             ))}
           </select>
-          {chain && <span className="pill">Spot <strong>{fmt(chain.spot)}</strong></span>}
+          {chain && (
+            <span className="pill">
+              Spot <strong>{fmt(chain.spot)}</strong>
+            </span>
+          )}
         </div>
       </div>
       <div className="panel-body">
+        <TableToolbar
+          q={tq.q}
+          setQ={tq.setQ}
+          placeholder="Filter strike / LTP…"
+          shown={tq.rows.length}
+          total={tq.total}
+        />
         <div className="table-wrap" style={{ maxHeight: 520 }}>
-          <table>
+          <table className="dense-table">
             <thead>
               <tr>
-                <th>CE LTP</th>
+                <SortTh
+                  label="CE LTP"
+                  colKey="ce_ltp"
+                  sortKey={tq.sortKey}
+                  sortDir={tq.sortDir}
+                  onSort={tq.toggleSort}
+                />
                 <th>CE Bid</th>
                 <th>CE Ask</th>
-                <th>Strike</th>
+                <SortTh
+                  label="Strike"
+                  colKey="strike"
+                  sortKey={tq.sortKey}
+                  sortDir={tq.sortDir}
+                  onSort={tq.toggleSort}
+                />
                 <th>PE Bid</th>
                 <th>PE Ask</th>
-                <th>PE LTP</th>
+                <SortTh
+                  label="PE LTP"
+                  colKey="pe_ltp"
+                  sortKey={tq.sortKey}
+                  sortDir={tq.sortDir}
+                  onSort={tq.toggleSort}
+                />
               </tr>
             </thead>
             <tbody>
-              {strikes.map((r) => (
+              {tq.rows.map((r) => (
                 <tr key={r.strike}>
                   <td className="mono">{fmt(r.CE?.ltp)}</td>
                   <td className="mono">{fmt(r.CE?.bid)}</td>
