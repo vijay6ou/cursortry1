@@ -15,26 +15,33 @@ logger = logging.getLogger("options.runtime")
 
 class Runtime:
     def __init__(self) -> None:
-        self.mode = get_settings().trading_mode.upper()
+        self.mode = "SIM"
         self.broker = sim_mod.broker
         self.market = sim_feed_mod.market_data
+        self._started = False
 
-    def refresh(self) -> None:
-        settings = reload_settings()
-        self.mode = settings.trading_mode.upper()
+    def refresh(self, force: bool = False) -> None:
+        settings = get_settings()
+        mode = settings.trading_mode.upper()
+        if not force and mode == self.mode and self._started:
+            return
+        prev = self.mode
+        self.mode = mode
         if self.mode == "LIVE":
             self.broker = jainam_broker
             self.market = live_market
-            logger.warning("TRADING_MODE=LIVE — real orders / real money via Jainam")
+            if prev != "LIVE":
+                logger.warning("TRADING_MODE=LIVE — real orders / real money via Jainam")
         else:
             self.broker = sim_mod.broker
             self.market = sim_feed_mod.market_data
-            logger.info("TRADING_MODE=SIM — paper trading")
+            if prev != "SIM":
+                logger.info("TRADING_MODE=SIM — paper trading")
 
     def ensure_started(self) -> None:
-        self.refresh()
+        reload_settings()
+        self.refresh(force=True)
         if self.mode == "LIVE":
-            # stop sim if running
             try:
                 sim_feed_mod.market_data.stop()
             except Exception:
@@ -46,6 +53,7 @@ class Runtime:
             except Exception:
                 pass
             sim_feed_mod.market_data.start()
+        self._started = True
 
 
 runtime = Runtime()
