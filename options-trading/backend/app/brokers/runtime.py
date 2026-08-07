@@ -38,19 +38,24 @@ class Runtime:
             if prev != "SIM":
                 logger.info("TRADING_MODE=SIM — paper trading")
 
-    def ensure_started(self) -> None:
+    def ensure_started(self, *, do_login: bool = True) -> None:
         reload_settings()
         self.refresh(force=True)
         if self.mode == "LIVE":
-            # Attempt Jainam login; if broker rejects keys, keep LIVE config
-            # but fall back market feed to simulator so the UI remains usable.
-            try:
-                from app.brokers.jainam_xts import JainamAPIError, jainam_client
+            logged_in = False
+            if do_login:
+                try:
+                    from app.brokers.jainam_xts import JainamAPIError, jainam_client
 
-                if not jainam_client.interactive_logged_in or not jainam_client.market_logged_in:
+                    # Pause feed so polls cannot race a token rotation
+                    try:
+                        live_market.stop()
+                    except Exception:
+                        pass
                     try:
                         jainam_client.login_all()
                         logger.info("Jainam LIVE login successful")
+                        logged_in = True
                     except JainamAPIError as exc:
                         logger.error(
                             "Jainam LIVE login failed (%s). "
@@ -59,23 +64,34 @@ class Runtime:
                         )
                         self.market = sim_feed_mod.market_data
                         sim_feed_mod.market_data.start()
-                        try:
-                            live_market.stop()
-                        except Exception:
-                            pass
                         self._started = True
                         return
-            except Exception as exc:
-                logger.error("LIVE startup error: %s", exc)
-                self.market = sim_feed_mod.market_data
-                sim_feed_mod.market_data.start()
-                self._started = True
-                return
+                except Exception as exc:
+                    logger.error("LIVE startup error: %s", exc)
+                    self.market = sim_feed_mod.market_data
+                    sim_feed_mod.market_data.start()
+                    self._started = True
+                    return
+            else:
+                logged_in = (
+                    jainam_client.interactive_logged_in and jainam_client.market_logged_in
+                )
+
             try:
                 sim_feed_mod.market_data.stop()
             except Exception:
                 pass
-            live_market.start()
+            self.broker = jainam_broker
+            self.market = live_market
+            if logged_in:
+                try:
+                    from app.market.live_instruments import live_instruments
+
+                    if not live_instruments.loaded:
+                        live_instruments.load(force=True)
+                except Exception as exc:
+                    logger.warning("Instrument master load: %s", exc)
+                live_market.activate()
         else:
             try:
                 live_market.stop()
@@ -86,6 +102,28 @@ class Runtime:
 
 
 runtime = Runtime()
+
+
+def activate_live_after_login() -> dict:
+    """Call after explicit /broker/login so UI gets live books + quotes."""
+    reload_settings()
+    runtime.refresh(force=True)
+    runtime.broker = jainam_broker
+    runtime.market = live_market
+    try:
+        sim_feed_mod.market_data.stop()
+    except Exception:
+        pass
+    try:
+        from app.market.live_instruments import live_instruments
+
+        if not live_instruments.loaded:
+            live_instruments.load(force=True)
+    except Exception as exc:
+        logger.warning("Instrument master load: %s", exc)
+    feed_status = live_market.activate()
+    runtime._started = True
+    return feed_status
 
 
 def active_broker():
@@ -112,13 +150,15 @@ def broker_status() -> dict:
     if settings.is_live:
         jstatus = jainam_client.status()
         status["jainam"] = jstatus
-        if not jstatus.get("interactive_logged_in"):
+        status["live_feed"] = live_market.status()
+        if not jstatus.get("interactive_logged_in") or not jstatus.get("market_logged_in"):
             status["warning"] = (
-                "LIVE configured but Jainam login failed (Data Not found). "
-                "Fix/activate SMPC API keys, then click Go LIVE + Login. "
-                "Market quotes may use simulator until login succeeds."
+                "LIVE mode but Jainam not fully logged in. Click Go LIVE + Login. "
+                "Market quotes stay empty until login succeeds."
             )
             status["login_required"] = True
+        elif live_market.last_error:
+            status["warning"] = f"LIVE connected but feed issue: {live_market.last_error}"
     else:
         status["jainam"] = {
             "broker": "SIMULATOR",
@@ -126,4 +166,5 @@ def broker_status() -> dict:
             "market_logged_in": True,
         }
         status["login_required"] = False
+        status["live_feed"] = {"running": False}
     return status

@@ -175,6 +175,7 @@ export default function App() {
   const [portfolios, setPortfolios] = useState([]);
   const [orders, setOrders] = useState([]);
   const [positions, setPositions] = useState([]);
+  const [balance, setBalance] = useState(null);
   const [tags, setTags] = useState([]);
   const [config, setConfig] = useState(defaultConfig);
   const [expiries, setExpiries] = useState([]);
@@ -221,6 +222,16 @@ export default function App() {
       setPositions(pos);
       setTags(t);
       setBroker(b);
+      if (b?.is_live && b?.jainam?.interactive_logged_in) {
+        try {
+          const bal = await api.brokerBalance();
+          setBalance(bal?.balance || null);
+        } catch {
+          setBalance(null);
+        }
+      } else {
+        setBalance(null);
+      }
     } catch (e) {
       /* ignore transient */
     }
@@ -392,7 +403,37 @@ export default function App() {
             <span className="pill">
               Jainam{" "}
               <strong>
-                {broker?.jainam?.interactive_logged_in ? "LOGGED IN" : "NOT LOGGED IN"}
+                {broker?.jainam?.interactive_logged_in && broker?.jainam?.market_logged_in
+                  ? "CONNECTED"
+                  : "NOT LOGGED IN"}
+              </strong>
+            </span>
+          )}
+          {broker?.is_live && (
+            <span className="pill">
+              Feed{" "}
+              <strong>
+                {broker?.live_feed?.running
+                  ? `${broker.live_feed.watching || 0} sym`
+                  : "OFF"}
+              </strong>
+            </span>
+          )}
+          <span className="pill">
+            Orders <strong>{orders.length}</strong>
+          </span>
+          <span className="pill">
+            Pos <strong>{positions.length}</strong>
+          </span>
+          {balance?.BalanceList?.[0]?.limitObject?.RMSSubLimits && (
+            <span className="pill">
+              Margin{" "}
+              <strong>
+                {fmt(
+                  Number(
+                    balance.BalanceList[0].limitObject.RMSSubLimits.netMarginAvailable || 0
+                  )
+                )}
               </strong>
             </span>
           )}
@@ -405,8 +446,13 @@ export default function App() {
             onClick={() =>
               act(async () => {
                 await api.setMode("LIVE", LIVE_PHRASE);
-                await api.brokerLogin();
-              }, "LIVE mode + Jainam login")
+                const login = await api.brokerLogin();
+                const ex = await api.expiries(config.symbol || "NIFTY");
+                setExpiries(ex);
+                if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
+                await refresh();
+                return login;
+              }, "LIVE connected — books & feed active")
             }
           >
             Go LIVE + Login
@@ -447,22 +493,24 @@ export default function App() {
             <div className="px">{fmt(u.spot)}</div>
             <div className="chg">
               Fut {fmt(u.future)} · Lot {u.lot_size}
-              <div className="actions-row" style={{ marginTop: 6 }}>
-                <button
-                  className="btn btn-ghost"
-                  style={{ padding: "4px 8px", fontSize: 12 }}
-                  onClick={() => api.bump(u.symbol, -10).then(() => api.underlyings().then(setUnderlyings))}
-                >
-                  −10
-                </button>
-                <button
-                  className="btn btn-ghost"
-                  style={{ padding: "4px 8px", fontSize: 12 }}
-                  onClick={() => api.bump(u.symbol, 10).then(() => api.underlyings().then(setUnderlyings))}
-                >
-                  +10
-                </button>
-              </div>
+              {!broker?.is_live && (
+                <div className="actions-row" style={{ marginTop: 6 }}>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ padding: "4px 8px", fontSize: 12 }}
+                    onClick={() => api.bump(u.symbol, -10).then(() => api.underlyings().then(setUnderlyings))}
+                  >
+                    −10
+                  </button>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ padding: "4px 8px", fontSize: 12 }}
+                    onClick={() => api.bump(u.symbol, 10).then(() => api.underlyings().then(setUnderlyings))}
+                  >
+                    +10
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         ))}

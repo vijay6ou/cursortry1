@@ -56,7 +56,9 @@ def set_trading_mode(req: ModeRequest):
     reload_settings()
     from app.brokers.runtime import runtime
 
-    runtime.ensure_started()
+    # Mode switch alone does not rotate tokens — UI "Go LIVE + Login" calls /login next.
+    # Avoid double-login races that invalidate the session mid-feed.
+    runtime.ensure_started(do_login=False)
     return {"ok": True, "trading_mode": mode, **broker_status()}
 
 
@@ -71,9 +73,16 @@ def broker_login():
             "Set JAINAM_INTERACTIVE_* and JAINAM_MARKET_* keys in environment / .env",
         )
     from app.brokers.jainam_xts import JainamAPIError, jainam_client
+    from app.brokers.runtime import activate_live_after_login, broker_status as status_fn
+    from app.market.live_feed import live_market
     from app.market.live_instruments import live_instruments
 
     try:
+        # Stop feed before rotating tokens
+        try:
+            live_market.stop()
+        except Exception:
+            pass
         result = jainam_client.login_all()
         try:
             count = live_instruments.load(force=True)
@@ -81,7 +90,9 @@ def broker_login():
         except Exception as exc:
             result["instruments_loaded"] = 0
             result["instruments_error"] = str(exc)
-        return {"ok": True, "data": result, "status": jainam_client.status()}
+        feed = activate_live_after_login()
+        result["live_feed"] = feed
+        return {"ok": True, "data": result, "status": status_fn()}
     except JainamAPIError as exc:
         raise HTTPException(400, str(exc))
 
@@ -146,6 +157,18 @@ def list_underlyings(exchange: Optional[str] = None):
 def get_expiries(symbol: str):
     if symbol not in UNDERLYINGS:
         raise HTTPException(404, "Unknown symbol")
+    settings = get_settings()
+    if settings.is_live:
+        from app.market.live_instruments import live_instruments
+
+        if not live_instruments.loaded:
+            try:
+                live_instruments.load()
+            except Exception:
+                pass
+        exps = live_instruments.expiries(symbol)
+        if exps:
+            return [e.isoformat() for e in exps]
     return [e.isoformat() for e in instrument_master.expiries(symbol)]
 
 
@@ -154,6 +177,16 @@ def get_strikes(symbol: str, depth: int = 20, strike_step: Optional[float] = Non
     if symbol not in UNDERLYINGS:
         raise HTTPException(404, "Unknown symbol")
     spot = market_data.get_spot(symbol)
+    settings = get_settings()
+    if settings.is_live:
+        from app.market.live_instruments import live_instruments
+
+        exps = live_instruments.expiries(symbol)
+        if exps:
+            return {
+                "spot": spot,
+                "strikes": live_instruments.strikes(symbol, exps[0], spot, depth),
+            }
     return {
         "spot": spot,
         "strikes": instrument_master.strikes_around(symbol, spot, depth, strike_step),
@@ -164,7 +197,74 @@ def get_strikes(symbol: str, depth: int = 20, strike_step: Optional[float] = Non
 def option_chain(symbol: str, expiry: Optional[str] = None):
     if symbol not in UNDERLYINGS:
         raise HTTPException(404, "Unknown symbol")
+    settings = get_settings()
     snap = market_data.snapshot(symbol)
+    if settings.is_live:
+        from app.brokers.jainam_xts import SEGMENT_CODE
+        from app.market.live_feed import live_market
+        from app.market.live_instruments import live_instruments
+
+        if not live_instruments.loaded:
+            try:
+                live_instruments.load()
+            except Exception:
+                pass
+        exps = live_instruments.expiries(symbol)
+        if not exps:
+            raise HTTPException(400, "No live expiries — refresh instrument master after login")
+        exp = date.fromisoformat(expiry) if expiry else exps[0]
+        strikes = live_instruments.strikes(symbol, exp, snap.spot, depth=12)
+        watch = []
+        meta_rows = []
+        for strike in strikes:
+            for opt in ("CE", "PE"):
+                key = live_instruments._key(symbol, exp, strike, opt)
+                inst = live_instruments.by_key.get(key)
+                if not inst:
+                    continue
+                seg = SEGMENT_CODE.get(inst.exchange_segment, 2)
+                watch.append(
+                    {
+                        "exchangeSegment": seg,
+                        "exchangeInstrumentID": inst.exchange_instrument_id,
+                        "tradingSymbol": inst.trading_symbol,
+                    }
+                )
+                meta_rows.append((inst, strike, opt))
+        if watch:
+            live_market.watch_instruments(watch)
+            try:
+                live_market._poll_once()
+            except Exception:
+                pass
+        rows = []
+        for inst, strike, opt in meta_rows:
+            q = (
+                live_market.quote_by_id(inst.exchange_instrument_id)
+                or live_market.quote(inst.trading_symbol)
+            )
+            rows.append(
+                {
+                    "trading_symbol": inst.trading_symbol,
+                    "strike": strike,
+                    "type": opt,
+                    "ltp": q.ltp if q else 0,
+                    "bid": q.bid if q else 0,
+                    "ask": q.ask if q else 0,
+                    "oi": q.oi if q else 0,
+                    "volume": q.volume if q else 0,
+                    "exchange_instrument_id": inst.exchange_instrument_id,
+                }
+            )
+        rows.sort(key=lambda r: (r["strike"], r["type"]))
+        return {
+            "symbol": symbol,
+            "expiry": exp.isoformat(),
+            "spot": live_market.get_spot(symbol),
+            "future": live_market.get_future(symbol),
+            "chain": rows,
+        }
+
     exp = date.fromisoformat(expiry) if expiry else instrument_master.expiries(symbol)[0]
     rows = []
     for tsym, q in snap.quotes.items():

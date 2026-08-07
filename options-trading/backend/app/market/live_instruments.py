@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -37,35 +38,36 @@ def _parse_expiry(raw: str) -> Optional[date]:
     raw = (raw or "").strip()
     if not raw or raw in ("0", "-1"):
         return None
-    for fmt in ("%d%b%Y", "%d-%b-%Y", "%Y-%m-%d", "%d%b%y", "%d-%m-%Y"):
+    # Prefer explicit date strings — never treat large instrument IDs as epochs
+    for fmt in (
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%d",
+        "%d%b%Y",
+        "%d-%b-%Y",
+        "%d%b%y",
+        "%d-%m-%Y",
+    ):
         try:
-            return datetime.strptime(raw.replace(" ", ""), fmt).date()
+            return datetime.strptime(raw.replace(" ", "")[:26], fmt).date()
         except ValueError:
             continue
-    # epoch ms / seconds
-    try:
-        ts = int(float(raw))
-        if ts > 10_000_000_000:
-            ts //= 1000
-        return datetime.utcfromtimestamp(ts).date()
-    except Exception:
-        return None
+    return None
 
 
 def _parse_master_line(line: str) -> Optional[XTSInstrument]:
     """
-    XTS master is typically pipe-delimited. Field order varies slightly by broker;
-    we detect by heuristics on known columns.
-    Common layout (approx):
-    ExchangeSegment|ExchangeInstrumentID|...|Name|...|Series|...|InstrumentType|...|StrikePrice|...|Expiry|...|LotSize|TickSize|...
+    Jainam SMPD master columns (observed):
+    0 ExchangeSegment | 1 ExchangeInstrumentID | 2 InstTypeNum | 3 Name |
+    4 TradingSymbol | 5 Series | 6 SeriesName | 7 InstrumentID |
+    8 HighBand | 9 LowBand | … | Expiry(ISO) | Strike(opt) | OptCode | DisplayName | …
     """
     parts = [p.strip() for p in line.strip().split("|")]
-    if len(parts) < 10:
+    if len(parts) < 12:
         return None
     try:
         segment = parts[0]
         if segment not in ("NSEFO", "BSEFO", "2", "12"):
-            # numeric segment codes
             if segment.isdigit():
                 segment = {2: "NSEFO", 12: "BSEFO"}.get(int(segment), segment)
             else:
@@ -74,76 +76,80 @@ def _parse_master_line(line: str) -> Optional[XTSInstrument]:
     except Exception:
         return None
 
-    # Heuristic scan
     name = parts[3] if len(parts) > 3 else ""
     trading_symbol = parts[4] if len(parts) > 4 else name
-    description = parts[5] if len(parts) > 5 else trading_symbol
-    series = ""
-    instrument_type = ""
+    series = (parts[5] if len(parts) > 5 else "").upper()
+    description = parts[6] if len(parts) > 6 else trading_symbol
+
     option_type = None
+    instrument_type = series or "UNK"
     strike = None
     expiry = None
     lot_size = 1
     tick_size = 0.05
 
-    # Find option type CE/PE
-    for p in parts:
-        up = p.upper()
-        if up in ("CE", "PE", "FF", "FUT", "FUTURES", "OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"):
-            if up in ("CE", "PE"):
-                option_type = up
-                instrument_type = up
-            else:
-                instrument_type = up
-        if up in ("OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK", "IF", "IO"):
-            series = up
+    # Expiry + strike sit after the ISO expiry column
+    for i, p in enumerate(parts):
+        if "T" in p and p[:4].isdigit():
+            exp = _parse_expiry(p)
+            if exp and 2024 <= exp.year <= 2035:
+                expiry = exp
+                # Options: next field is strike
+                if i + 1 < len(parts):
+                    try:
+                        cand = float(parts[i + 1])
+                        if series.startswith("OPT") or series in ("IO", "IF"):
+                            if 50 <= cand <= 200000:
+                                strike = cand
+                    except ValueError:
+                        pass
+                break
 
-    # Strike: float-looking field away from id
-    for p in parts[6:]:
-        try:
-            v = float(p)
-            if 50 <= v <= 200000 and v == int(v) or (v > 10 and "." in p):
-                # prefer round strike-like
-                if strike is None and v >= 50:
-                    strike = v
-        except ValueError:
-            pass
-
-    # Expiry
-    for p in parts:
-        exp = _parse_expiry(p)
-        if exp and exp.year >= 2020:
-            expiry = exp
-            break
-
-    # Lot / tick near end
-    for p in reversed(parts[-8:]):
-        try:
-            v = float(p)
-            if v >= 1 and v == int(v) and lot_size == 1 and v < 100000:
-                lot_size = int(v)
-            elif 0 < v < 1:
-                tick_size = v
-        except ValueError:
-            continue
-
-    underlying = name.upper().split()[0] if name else ""
-    # Map common names
-    for sym in UNDERLYINGS:
-        if underlying.startswith(sym) or sym in (name or "").upper() or sym in (trading_symbol or "").upper():
-            underlying = sym
-            break
-
-    if not instrument_type and option_type:
-        instrument_type = option_type
-    if instrument_type in ("FUTIDX", "FUTSTK", "FF", "FUT", "FUTURES") or (
-        "FUT" in (trading_symbol or "").upper() and not option_type
-    ):
+    tsu = (trading_symbol or "").upper()
+    if series.startswith("OPT") or series in ("IO",):
+        if tsu.endswith("CE") or re.search(r"\bCE\b", " ".join(parts).upper()):
+            option_type = "CE"
+            instrument_type = "CE"
+        elif tsu.endswith("PE") or re.search(r"\bPE\b", " ".join(parts).upper()):
+            option_type = "PE"
+            instrument_type = "PE"
+    elif series.startswith("FUT") or series in ("IF", "FF"):
         instrument_type = "FUT"
         option_type = None
 
+    # Lot / tick: prefer modest integers near the middle of the row
+    for p in parts[10:16]:
+        try:
+            v = float(p)
+            if v in (0.05, 0.1, 0.01, 0.25):
+                tick_size = v
+            elif v >= 1 and v == int(v) and 1 <= v <= 50000:
+                # lot-like; take last reasonable
+                if v not in (1,) or lot_size == 1:
+                    if v > 1:
+                        lot_size = int(v)
+        except ValueError:
+            continue
+
+    # Strike fallback from trading symbol e.g. NIFTY2681124500CE
+    if strike is None and option_type:
+        m = re.search(r"(\d{3,6})(CE|PE)$", tsu)
+        if m:
+            strike = float(m.group(1))
+
+    underlying = (name or "").upper().split()[0] if name else ""
+    for sym in UNDERLYINGS:
+        if underlying == sym or underlying.startswith(sym) or sym in (name or "").upper():
+            underlying = sym
+            break
+    # Avoid mapping MIDCPNIFTY → NIFTY via substring; prefer longest match
+    for sym in sorted(UNDERLYINGS.keys(), key=len, reverse=True):
+        if sym in (name or "").upper() or sym in tsu:
+            underlying = sym
+            break
+
     return XTSInstrument(
-        exchange_segment="NSEFO" if "NSE" in segment else "BSEFO",
+        exchange_segment="NSEFO" if "NSE" in str(segment) else "BSEFO",
         exchange_instrument_id=iid,
         name=name or underlying,
         description=description,

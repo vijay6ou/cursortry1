@@ -223,6 +223,9 @@ class JainamXTSClient:
 
     def login_all(self) -> dict:
         with self._lock:
+            # Pick up latest .env / mode after reload_settings()
+            self.settings = get_settings()
+            self._verify = not self.settings.jainam_disable_ssl_verify
             interactive = self.interactive_login()
             market = self.market_login()
             return {
@@ -804,7 +807,8 @@ class JainamBroker:
                 local = [o for o in self.orders.values() if o.portfolio_id == portfolio_id]
                 return local or live
             return live or list(self.orders.values())
-        except Exception:
+        except Exception as exc:
+            logger.warning("Live order book fetch failed: %s", exc)
             orders = list(self.orders.values())
             if portfolio_id:
                 orders = [o for o in orders if o.portfolio_id == portfolio_id]
@@ -812,12 +816,11 @@ class JainamBroker:
 
     def list_positions(self, portfolio_id: str | None = None) -> list[Position]:
         try:
-            raw = self.client.get_positions("DayWise")
+            raw = self.client.get_positions("NetWise")
             rows = []
             if isinstance(raw, dict):
                 rows = raw.get("positionList") or raw.get("positions") or []
                 if not rows:
-                    # sometimes nested
                     for v in raw.values():
                         if isinstance(v, list):
                             rows = v
@@ -826,42 +829,61 @@ class JainamBroker:
                 rows = raw
             out: list[Position] = []
             for row in rows:
-                qty = int(
-                    row.get("Quantity")
-                    or row.get("NetQuantity")
-                    or row.get("OpenQuantity")
-                    or 0
-                )
+                try:
+                    qty = int(float(row.get("Quantity") or row.get("NetQuantity") or 0))
+                except Exception:
+                    qty = 0
                 if qty == 0:
                     continue
                 txn = TransactionType.BUY if qty > 0 else TransactionType.SELL
+                buy_avg = float(row.get("BuyAveragePrice") or row.get("ActualBuyAveragePrice") or 0)
+                sell_avg = float(
+                    row.get("SellAveragePrice") or row.get("ActualSellAveragePrice") or 0
+                )
+                avg = buy_avg if qty > 0 else sell_avg
+                if not avg:
+                    avg = float(row.get("AverageTradedPrice") or row.get("BEP") or 0)
+                tsym = str(row.get("TradingSymbol") or "")
+                opt = OptionType.CE if " CE" in f" {tsym}" or tsym.endswith("CE") else OptionType.PE
+                if " PE" in f" {tsym}" or tsym.endswith("PE"):
+                    opt = OptionType.PE
+                elif " CE" in f" {tsym}" or tsym.endswith("CE"):
+                    opt = OptionType.CE
+                seg = str(row.get("ExchangeSegment") or "NSEFO")
+                mtm = float(row.get("MTM") or row.get("UnrealizedMTM") or row.get("RealizedMTM") or 0)
                 out.append(
                     Position(
-                        portfolio_id=portfolio_id or "",
-                        portfolio_name=str(row.get("TradingSymbol") or ""),
+                        portfolio_id=portfolio_id or "LIVE",
+                        portfolio_name=tsym,
                         leg_id=0,
-                        exchange=Exchange.NSEFO
-                        if "NSE" in str(row.get("ExchangeSegment", "NSEFO"))
-                        else Exchange.BSEFO,
-                        trading_symbol=str(row.get("TradingSymbol") or ""),
-                        option_type=OptionType.CE
-                        if "CE" in str(row.get("TradingSymbol") or "")
-                        else OptionType.PE,
-                        product=Product.MIS
-                        if row.get("ProductType") == "MIS"
-                        else Product.NRML,
+                        exchange=Exchange.NSEFO if "NSE" in seg else Exchange.BSEFO,
+                        trading_symbol=tsym,
+                        option_type=opt,
+                        product=Product.MIS if row.get("ProductType") == "MIS" else Product.NRML,
                         transaction=txn,
                         qty=abs(qty),
-                        avg_price=float(
-                            row.get("AverageTradedPrice")
-                            or row.get("SumAvgPrice")
-                            or 0
-                        ),
+                        avg_price=avg,
                         ltp=float(row.get("LTP") or row.get("LastTradedPrice") or 0),
-                        pnl=float(row.get("RealizedMTM") or row.get("UnrealizedMTM") or 0),
+                        pnl=mtm,
                     )
                 )
+            # Enrich LTP from live feed when broker omits it
             if out:
+                try:
+                    from app.market.live_feed import live_market
+
+                    for p in out:
+                        if p.ltp:
+                            continue
+                        q = live_market.quote(p.trading_symbol)
+                        if q and q.ltp:
+                            p.ltp = q.ltp
+                            # rough MTM if broker sent 0
+                            if not p.pnl and p.avg_price:
+                                mult = 1 if p.transaction == TransactionType.BUY else -1
+                                p.pnl = (p.ltp - p.avg_price) * p.qty * mult
+                except Exception:
+                    pass
                 return out
         except Exception as exc:
             logger.warning("Live positions fetch failed: %s", exc)
