@@ -1,0 +1,78 @@
+const BASE = "";
+
+async function req(path, options = {}) {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try {
+      const body = await res.json();
+      msg = body.detail || body.message || JSON.stringify(body);
+    } catch {}
+    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+  }
+  return res.json();
+}
+
+export const api = {
+  underlyings: (exchange) =>
+    req(`/api/market/underlyings${exchange ? `?exchange=${exchange}` : ""}`),
+  expiries: (symbol) => req(`/api/market/expiries/${symbol}`),
+  strikes: (symbol, depth = 20) =>
+    req(`/api/market/strikes/${symbol}?depth=${depth}`),
+  chain: (symbol, expiry) =>
+    req(`/api/market/chain/${symbol}${expiry ? `?expiry=${expiry}` : ""}`),
+  snapshot: (symbol) => req(`/api/market/snapshot/${symbol}`),
+  bump: (symbol, points) =>
+    req("/api/market/bump", {
+      method: "POST",
+      body: JSON.stringify({ symbol, points }),
+    }),
+  sim: (body) =>
+    req("/api/market/sim", { method: "POST", body: JSON.stringify(body) }),
+  templates: () => req("/api/strategies/templates"),
+  tags: () => req("/api/strategies/tags"),
+  saveTag: (tag) =>
+    req("/api/strategies/tags", { method: "POST", body: JSON.stringify(tag) }),
+  strategySqOff: (tag) =>
+    req(`/api/strategies/${encodeURIComponent(tag)}/squareoff`, {
+      method: "POST",
+    }),
+  users: () => req("/api/users"),
+  userSqOff: (id) => req(`/api/users/${id}/squareoff`, { method: "POST" }),
+  portfolios: () => req("/api/portfolios"),
+  portfolio: (id) => req(`/api/portfolios/${id}`),
+  createPortfolio: (config) =>
+    req("/api/portfolios", { method: "POST", body: JSON.stringify(config) }),
+  updatePortfolio: (id, config) =>
+    req(`/api/portfolios/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
+  deletePortfolio: (id) =>
+    req(`/api/portfolios/${id}`, { method: "DELETE" }),
+  enable: (id) => req(`/api/portfolios/${id}/enable`, { method: "POST" }),
+  disable: (id) => req(`/api/portfolios/${id}/disable`, { method: "POST" }),
+  execute: (id) => req(`/api/portfolios/${id}/execute`, { method: "POST" }),
+  squareOff: (id) =>
+    req(`/api/portfolios/${id}/squareoff`, { method: "POST" }),
+  complete: (id) =>
+    req(`/api/portfolios/${id}/complete`, { method: "POST" }),
+  reset: (id) => req(`/api/portfolios/${id}/reset`, { method: "POST" }),
+  applyStrategy: (id, strategy) =>
+    req(`/api/portfolios/${id}/apply-strategy`, {
+      method: "POST",
+      body: JSON.stringify({ strategy }),
+    }),
+  part: (body) =>
+    req("/api/portfolios/part", { method: "POST", body: JSON.stringify(body) }),
+  orders: (pid) =>
+    req(`/api/orders${pid ? `?portfolio_id=${pid}` : ""}`),
+  cancelOrder: (id) => req(`/api/orders/${id}/cancel`, { method: "POST" }),
+  orderMarket: (id) => req(`/api/orders/${id}/market`, { method: "POST" }),
+  positions: (pid) =>
+    req(`/api/positions${pid ? `?portfolio_id=${pid}` : ""}`),
+  enums: () => req("/api/meta/enums"),
+};

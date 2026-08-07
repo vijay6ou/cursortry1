@@ -1,0 +1,394 @@
+"""REST API routes for the options trading module."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from app.brokers.simulator import broker
+from app.core.enums import Exchange, PredefinedStrategy
+from app.engine.portfolio_engine import engine
+from app.engine.strategies import STRATEGY_DESCRIPTIONS, build_strategy_legs
+from app.market.feed import market_data
+from app.market.instruments import UNDERLYINGS, instrument_master
+from app.models.schemas import (
+    ApiResponse,
+    PartEntryExitRequest,
+    PortfolioConfig,
+    StrategyTag,
+    UserAccount,
+)
+
+router = APIRouter()
+
+
+# --------------------------------------------------------------------------- market
+@router.get("/market/underlyings")
+def list_underlyings(exchange: Optional[str] = None):
+    items = []
+    for sym, meta in UNDERLYINGS.items():
+        if exchange and meta["exchange"].value != exchange:
+            continue
+        items.append(
+            {
+                "symbol": sym,
+                "exchange": meta["exchange"].value,
+                "lot_size": meta["lot_size"],
+                "strike_step": meta["strike_step"],
+                "spot": market_data.get_spot(sym),
+                "future": market_data.get_future(sym),
+                "day_open": market_data.day_open(sym),
+                "prev_close": market_data.prev_close(sym),
+                "index": meta.get("index", False),
+            }
+        )
+    return items
+
+
+@router.get("/market/expiries/{symbol}")
+def get_expiries(symbol: str):
+    if symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    return [e.isoformat() for e in instrument_master.expiries(symbol)]
+
+
+@router.get("/market/strikes/{symbol}")
+def get_strikes(symbol: str, depth: int = 20, strike_step: Optional[float] = None):
+    if symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    spot = market_data.get_spot(symbol)
+    return {
+        "spot": spot,
+        "strikes": instrument_master.strikes_around(symbol, spot, depth, strike_step),
+    }
+
+
+@router.get("/market/chain/{symbol}")
+def option_chain(symbol: str, expiry: Optional[str] = None):
+    if symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    snap = market_data.snapshot(symbol)
+    exp = date.fromisoformat(expiry) if expiry else instrument_master.expiries(symbol)[0]
+    rows = []
+    for tsym, q in snap.quotes.items():
+        inst = instrument_master.get(tsym)
+        if not inst or inst.expiry != exp or inst.instrument_type not in ("CE", "PE"):
+            continue
+        rows.append(
+            {
+                "trading_symbol": tsym,
+                "strike": inst.strike,
+                "type": inst.instrument_type,
+                "ltp": q.ltp,
+                "bid": q.bid,
+                "ask": q.ask,
+                "oi": q.oi,
+                "volume": q.volume,
+            }
+        )
+    rows.sort(key=lambda r: (r["strike"], r["type"]))
+    return {
+        "symbol": symbol,
+        "expiry": exp.isoformat(),
+        "spot": snap.spot,
+        "future": snap.future,
+        "chain": rows,
+    }
+
+
+@router.get("/market/snapshot/{symbol}")
+def snapshot(symbol: str):
+    if symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    snap = market_data.snapshot(symbol)
+    return snap.model_dump(mode="json")
+
+
+class BumpRequest(BaseModel):
+    symbol: str
+    points: float
+
+
+@router.post("/market/bump")
+def bump_market(req: BumpRequest):
+    if req.symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    market_data.bump(req.symbol, req.points)
+    return {"ok": True, "spot": market_data.get_spot(req.symbol)}
+
+
+class SimControl(BaseModel):
+    speed: Optional[float] = None
+    paused: Optional[bool] = None
+
+
+@router.post("/market/sim")
+def sim_control(req: SimControl):
+    if req.speed is not None:
+        market_data.speed = max(0.1, min(req.speed, 20))
+    if req.paused is not None:
+        market_data.paused = req.paused
+    return {"speed": market_data.speed, "paused": market_data.paused}
+
+
+# --------------------------------------------------------------------------- strategies
+@router.get("/strategies/templates")
+def strategy_templates():
+    return [
+        {
+            "name": s.value,
+            "description": STRATEGY_DESCRIPTIONS.get(s.value, ""),
+            "legs": [l.model_dump(mode="json") for l in build_strategy_legs(s)],
+        }
+        for s in PredefinedStrategy
+    ]
+
+
+@router.get("/strategies/tags")
+def list_strategy_tags():
+    return [s.model_dump(mode="json") for s in engine.strategies.values()]
+
+
+@router.post("/strategies/tags")
+def upsert_strategy_tag(tag: StrategyTag):
+    engine.strategies[tag.name] = tag
+    return tag
+
+
+@router.post("/strategies/{tag}/squareoff")
+def strategy_sqoff(tag: str):
+    done = engine.strategy_square_off(tag)
+    return ApiResponse(message=f"Squared off {len(done)} portfolios", data=done)
+
+
+# --------------------------------------------------------------------------- users
+@router.get("/users")
+def list_users():
+    return [u.model_dump(mode="json") for u in engine.users.values()]
+
+
+@router.post("/users")
+def upsert_user(user: UserAccount):
+    engine.users[user.id] = user
+    return user
+
+
+@router.post("/users/{user_id}/squareoff")
+def user_sqoff(user_id: str):
+    done = engine.user_square_off(user_id)
+    return ApiResponse(message=f"User sqoff {len(done)} portfolios", data=done)
+
+
+# --------------------------------------------------------------------------- portfolios
+@router.get("/portfolios")
+def list_portfolios():
+    return [p.model_dump(mode="json") for p in engine.list_portfolios()]
+
+
+@router.get("/portfolios/{pid}")
+def get_portfolio(pid: str):
+    rt = engine.get_portfolio(pid)
+    if not rt:
+        raise HTTPException(404, "Portfolio not found")
+    return rt.model_dump(mode="json")
+
+
+@router.post("/portfolios")
+def create_portfolio(config: PortfolioConfig):
+    # auto-set exchange from symbol
+    meta = UNDERLYINGS.get(config.symbol)
+    if meta:
+        config.exchange = meta["exchange"]
+    rt = engine.create_portfolio(config)
+    return rt.model_dump(mode="json")
+
+
+@router.put("/portfolios/{pid}")
+def update_portfolio(pid: str, config: PortfolioConfig):
+    config.id = pid
+    try:
+        rt = engine.update_portfolio(config)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return rt.model_dump(mode="json")
+
+
+@router.delete("/portfolios/{pid}")
+def delete_portfolio(pid: str):
+    try:
+        ok = engine.delete_portfolio(pid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not ok:
+        raise HTTPException(404, "Not found")
+    return ApiResponse(message="Deleted")
+
+
+@router.post("/portfolios/{pid}/enable")
+def enable_portfolio(pid: str):
+    try:
+        return engine.enable(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/portfolios/{pid}/disable")
+def disable_portfolio(pid: str):
+    try:
+        return engine.disable(pid).model_dump(mode="json")
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/portfolios/{pid}/execute")
+def execute_portfolio(pid: str):
+    try:
+        return engine.execute(pid, manual=True).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/portfolios/{pid}/squareoff")
+def squareoff_portfolio(pid: str):
+    try:
+        return engine.square_off(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+
+
+@router.post("/portfolios/{pid}/complete")
+def complete_portfolio(pid: str):
+    try:
+        return engine.mark_completed(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+
+
+@router.post("/portfolios/{pid}/reset")
+def reset_portfolio(pid: str):
+    try:
+        return engine.reset_portfolio(pid).model_dump(mode="json")
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+class ApplyStrategyRequest(BaseModel):
+    strategy: str
+
+
+@router.post("/portfolios/{pid}/apply-strategy")
+def apply_strategy(pid: str, req: ApplyStrategyRequest):
+    try:
+        return engine.apply_predefined(pid, req.strategy).model_dump(mode="json")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/portfolios/part")
+def part_entry_exit(req: PartEntryExitRequest):
+    try:
+        return engine.part_entry_exit(
+            req.portfolio_id, req.leg_id, req.value, req.action
+        ).model_dump(mode="json")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+# --------------------------------------------------------------------------- orders / positions
+@router.get("/orders")
+def list_orders(portfolio_id: Optional[str] = None):
+    return [o.model_dump(mode="json") for o in broker.list_orders(portfolio_id)]
+
+
+@router.post("/orders/{order_id}/cancel")
+def cancel_order(order_id: str):
+    o = broker.cancel_order(order_id)
+    if not o:
+        raise HTTPException(404, "Order not found")
+    return o.model_dump(mode="json")
+
+
+@router.post("/orders/{order_id}/market")
+def order_to_market(order_id: str):
+    o = broker.modify_to_market(order_id)
+    if not o:
+        raise HTTPException(404, "Order not found")
+    return o.model_dump(mode="json")
+
+
+@router.get("/positions")
+def list_positions(portfolio_id: Optional[str] = None):
+    return [p.model_dump(mode="json") for p in broker.list_positions(portfolio_id)]
+
+
+# --------------------------------------------------------------------------- enums helper for UI
+@router.get("/meta/enums")
+def meta_enums():
+    from app.core import enums as e
+
+    def vals(enum_cls):
+        return [x.value for x in enum_cls]
+
+    return {
+        "exchanges": vals(e.Exchange),
+        "option_types": vals(e.OptionType),
+        "transactions": vals(e.TransactionType),
+        "products": vals(e.Product),
+        "strike_selection": vals(e.StrikeSelection),
+        "price_types": vals(e.PriceType),
+        "underlying_types": vals(e.UnderlyingType),
+        "target_sl_types": vals(e.TargetSLType),
+        "on_actions": vals(e.OnAction),
+        "execution_modes": vals(e.PortfolioExecutionMode),
+        "order_types": vals(e.OrderType),
+        "legs_execution": vals(e.LegsExecution),
+        "predefined_strategies": vals(e.PredefinedStrategy),
+        "relative_strikes": vals(e.RelativeStrike),
+        "monitoring_types": vals(e.MonitoringType),
+        "greek_value_types": vals(e.GreekValueType),
+    }
+
+
+@router.websocket("/ws/market/{symbol}")
+async def ws_market(websocket: WebSocket, symbol: str):
+    await websocket.accept()
+    if symbol not in UNDERLYINGS:
+        await websocket.close()
+        return
+    import asyncio
+
+    try:
+        while True:
+            snap = market_data.snapshot(symbol)
+            # slim payload
+            payload = {
+                "symbol": symbol,
+                "spot": snap.spot,
+                "future": snap.future,
+                "ts": snap.timestamp.isoformat(),
+            }
+            await websocket.send_json(payload)
+            await asyncio.sleep(0.5)
+    except WebSocketDisconnect:
+        return
+
+
+@router.websocket("/ws/portfolios")
+async def ws_portfolios(websocket: WebSocket):
+    await websocket.accept()
+    import asyncio
+
+    try:
+        while True:
+            data = [p.model_dump(mode="json") for p in engine.list_portfolios()]
+            await websocket.send_json(data)
+            await asyncio.sleep(0.8)
+    except WebSocketDisconnect:
+        return

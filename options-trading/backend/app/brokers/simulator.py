@@ -1,0 +1,174 @@
+"""Simulator broker — paper trading order execution."""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime
+from typing import Optional
+from uuid import uuid4
+
+from app.core.enums import OrderStatus, OrderType, TransactionType
+from app.market.feed import market_data
+from app.models.schemas import Order, Position
+
+
+class SimulatorBroker:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.orders: dict[str, Order] = {}
+        self.positions: dict[str, Position] = {}  # key: portfolio_id:leg_id:symbol
+        self.slippage_bps: float = 2.0  # 0.02%
+
+    def place_order(self, order: Order) -> Order:
+        with self._lock:
+            order.id = order.id or uuid4().hex[:12]
+            order.placed_at = datetime.utcnow()
+            order.updated_at = order.placed_at
+
+            quote = market_data.quote(order.trading_symbol)
+            if not quote:
+                order.status = OrderStatus.REJECTED
+                order.message = "No market quote"
+                self.orders[order.id] = order
+                return order
+
+            fill_price = self._fill_price(order, quote.ltp, quote.bid, quote.ask)
+            if order.order_type == OrderType.LIMIT and order.price is not None:
+                if order.transaction == TransactionType.BUY and fill_price > order.price:
+                    # leave open if limit not marketable; for sim fill at limit if close
+                    if quote.ask <= order.price * 1.01:
+                        fill_price = min(order.price, quote.ask)
+                    else:
+                        order.status = OrderStatus.OPEN
+                        order.message = "Limit pending"
+                        self.orders[order.id] = order
+                        return order
+                if order.transaction == TransactionType.SELL and fill_price < order.price:
+                    if quote.bid >= order.price * 0.99:
+                        fill_price = max(order.price, quote.bid)
+                    else:
+                        order.status = OrderStatus.OPEN
+                        order.message = "Limit pending"
+                        self.orders[order.id] = order
+                        return order
+
+            order.avg_price = round(fill_price, 2)
+            order.filled_qty = order.qty
+            order.status = OrderStatus.COMPLETE
+            order.message = "Filled (simulator)"
+            self.orders[order.id] = order
+            self._update_position(order)
+            return order
+
+    def _fill_price(self, order: Order, ltp: float, bid: float, ask: float) -> float:
+        slip = self.slippage_bps / 10000.0
+        if order.transaction == TransactionType.BUY:
+            base = ask if ask > 0 else ltp
+            return base * (1 + slip)
+        base = bid if bid > 0 else ltp
+        return base * (1 - slip)
+
+    def _pos_key(self, order: Order) -> str:
+        return f"{order.portfolio_id}:{order.leg_id}:{order.trading_symbol}"
+
+    def _update_position(self, order: Order) -> None:
+        key = self._pos_key(order)
+        pos = self.positions.get(key)
+        signed = order.qty if order.transaction == TransactionType.BUY else -order.qty
+
+        if order.is_exit:
+            if not pos:
+                return
+            # reduce position
+            if pos.transaction == TransactionType.BUY:
+                pos.qty = max(0, pos.qty - order.filled_qty)
+            else:
+                pos.qty = max(0, pos.qty - order.filled_qty)
+            if pos.qty == 0:
+                del self.positions[key]
+            else:
+                self.positions[key] = pos
+            return
+
+        if not pos:
+            self.positions[key] = Position(
+                portfolio_id=order.portfolio_id,
+                portfolio_name=order.portfolio_name,
+                leg_id=order.leg_id,
+                exchange=order.exchange,
+                trading_symbol=order.trading_symbol,
+                option_type=order.option_type,
+                product=order.product,
+                transaction=order.transaction,
+                qty=order.filled_qty,
+                avg_price=order.avg_price or 0.0,
+                ltp=order.avg_price or 0.0,
+                strategy_tag=order.strategy_tag,
+            )
+            return
+
+        # average up
+        total_qty = pos.qty + order.filled_qty
+        pos.avg_price = ((pos.avg_price * pos.qty) + (order.avg_price or 0) * order.filled_qty) / max(
+            total_qty, 1
+        )
+        pos.qty = total_qty
+        self.positions[key] = pos
+
+    def cancel_order(self, order_id: str) -> Optional[Order]:
+        with self._lock:
+            order = self.orders.get(order_id)
+            if not order:
+                return None
+            if order.status in (OrderStatus.OPEN, OrderStatus.PENDING, OrderStatus.PARTIAL):
+                order.status = OrderStatus.CANCELLED
+                order.updated_at = datetime.utcnow()
+                order.message = "Cancelled"
+            return order
+
+    def modify_to_market(self, order_id: str) -> Optional[Order]:
+        with self._lock:
+            order = self.orders.get(order_id)
+            if not order or order.status not in (
+                OrderStatus.OPEN,
+                OrderStatus.PENDING,
+                OrderStatus.PARTIAL,
+            ):
+                return order
+            remaining = order.qty - order.filled_qty
+            if remaining <= 0:
+                return order
+            order.order_type = OrderType.MARKET
+            order.qty = remaining
+            return self.place_order(order)
+
+    def list_orders(self, portfolio_id: str | None = None) -> list[Order]:
+        with self._lock:
+            orders = list(self.orders.values())
+            if portfolio_id:
+                orders = [o for o in orders if o.portfolio_id == portfolio_id]
+            return sorted(orders, key=lambda o: o.placed_at, reverse=True)
+
+    def list_positions(self, portfolio_id: str | None = None) -> list[Position]:
+        with self._lock:
+            positions = list(self.positions.values())
+            if portfolio_id:
+                positions = [p for p in positions if p.portfolio_id == portfolio_id]
+            # refresh LTP / PnL
+            for p in positions:
+                q = market_data.quote(p.trading_symbol)
+                if q:
+                    p.ltp = q.ltp
+                    if p.transaction == TransactionType.BUY:
+                        p.pnl = (p.ltp - p.avg_price) * p.qty
+                    else:
+                        p.pnl = (p.avg_price - p.ltp) * p.qty
+            return positions
+
+    def has_open_position(self, portfolio_id: str, leg_id: int, trading_symbol: str) -> bool:
+        key = f"{portfolio_id}:{leg_id}:{trading_symbol}"
+        with self._lock:
+            return key in self.positions and self.positions[key].qty > 0
+
+
+broker = SimulatorBroker()
