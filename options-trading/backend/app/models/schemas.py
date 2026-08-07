@@ -399,32 +399,71 @@ class Position(BaseModel):
 
 
 class StrategyGroupDefaults(BaseModel):
-    """Shared snappy defaults applied to every portfolio under a strategy tag/group."""
+    """Full shared settings for a strategy tag — cascaded onto every portfolio in the group."""
 
-    product: Optional[str] = None
-    buy_trades_first: Optional[bool] = None
-    tgt_sl_on_per_lot: Optional[bool] = None
-    move_sl_to_cost: Optional[bool] = None
-    positional: Optional[bool] = None
-    allow_far_strikes: Optional[bool] = None
-    legs_execution: Optional[str] = None
-    on_leg_fail: Optional[str] = None
-    default_lots: Optional[int] = None
-    start_time: Optional[str] = None  # HH:MM:SS
-    end_time: Optional[str] = None
-    sqoff_time: Optional[str] = None
-    entry_order_type: Optional[str] = None
-    exit_order_type: Optional[str] = None
-    execution_mode: Optional[str] = None
-    # Leg-level defaults cascaded onto all legs
-    target_type: Optional[str] = None
-    target_value: Optional[str] = None
-    sl_type: Optional[str] = None
-    sl_value: Optional[str] = None
-    on_target: Optional[str] = None
-    on_sl: Optional[str] = None
-    reexecute_count: Optional[int] = None
-    order_slicing: Optional[str] = None
+    # —— Portfolio flags (checkboxes) ——
+    product: Optional[str] = "MIS"
+    buy_trades_first: Optional[bool] = True
+    tgt_sl_on_per_lot: Optional[bool] = True
+    move_sl_to_cost: Optional[bool] = True
+    positional: Optional[bool] = False
+    implied_future: Optional[bool] = True
+    allow_far_strikes: Optional[bool] = True
+    premium_greek_legs: Optional[bool] = True
+    leg_sl_at_broker: Optional[bool] = False
+    trail_sl_only_after_move_to_cost: Optional[bool] = False
+
+    # —— Core / execution ——
+    legs_execution: Optional[str] = "Parallel"
+    on_leg_fail: Optional[str] = "ExitPlacedLegs"
+    default_lots: Optional[int] = 1
+    strike_selection: Optional[str] = "Relative"
+    underlying: Optional[str] = "Spot"
+    price_type: Optional[str] = "LTP"
+    start_time: Optional[str] = "09:20:00"
+    end_time: Optional[str] = "15:20:00"
+    sqoff_time: Optional[str] = "15:25:00"
+    entry_order_type: Optional[str] = "MARKET"
+    exit_order_type: Optional[str] = "MARKET"
+    execution_mode: Optional[str] = "Manual"
+
+    # —— Leg-level defaults ——
+    target_type: Optional[str] = "Premium"
+    target_value: Optional[str] = "65%"
+    sl_type: Optional[str] = "Premium"
+    sl_value: Optional[str] = "125%"
+    on_target: Optional[str] = "SqOff_Current_Portfolio"
+    on_sl: Optional[str] = "SqOff_Current_Portfolio"
+
+    # —— Combined target / SL ——
+    combined_target_type: Optional[str] = "None"
+    combined_target_value: Optional[str] = None
+    combined_on_target: Optional[str] = "None"
+    combined_sl_type: Optional[str] = "None"
+    combined_sl_value: Optional[str] = None
+    combined_on_sl: Optional[str] = "None"
+
+    # —— Extra / range / hedge ——
+    combined_wait_and_trade: Optional[str] = None
+    force_other_legs_on_wt: Optional[bool] = False
+    range_breakout_enabled: Optional[bool] = False
+    dynamic_hedge_enabled: Optional[bool] = False
+
+    # —— Other / reexecute / monitoring ——
+    reexecute_count: Optional[int] = 3
+    order_slicing: Optional[str] = "NotReqd"
+    trail_wait_and_trade: Optional[bool] = False
+    straddle_width_multiplier: Optional[float] = None
+    delay_between_legs_seconds: Optional[float] = 0.0
+    on_target_action_on: Optional[str] = "OnTarget_N_Trailing_Both"
+    on_sl_action_on: Optional[str] = "OnSL_N_Trailing_Both"
+    portfolio_reexec_safety_seconds: Optional[float] = 5.0
+    leg_reexec_safety_seconds: Optional[float] = 3.0
+    leg_tgt_monitoring: Optional[str] = "Realtime"
+    leg_sl_monitoring: Optional[str] = "Realtime"
+    combined_monitoring: Optional[str] = "Realtime"
+    exit_sell_trades_first: Optional[bool] = True
+    on_complete_reexecute: Optional[bool] = False
 
 
 class StrategyTag(BaseModel):

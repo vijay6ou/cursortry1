@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { SortTh, TableToolbar, useTableQuery } from "./TableTools";
+import StrategyTagEditor from "./StrategyTagEditor";
 
 const PAGE_SIZE = 25;
 
@@ -307,22 +308,13 @@ export function OrdersPanel({ orders, fmt, act, api }) {
   );
 }
 
-const DEFAULT_TAG_FIELDS = [
-  ["target_value", "Tgt %", "65%"],
-  ["sl_value", "SL %", "125%"],
-  ["product", "Product", "MIS"],
-  ["start_time", "Start", "09:20:00"],
-  ["sqoff_time", "SqOff", "15:25:00"],
-  ["default_lots", "Lots", "1"],
-];
-
-export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
+export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, onOpenTag }) {
   const tq = useTableQuery(tags, {
     searchKeys: ["name"],
     defaultSort: "name",
     defaultDir: "asc",
   });
-  const [edit, setEdit] = useState(null); // tag name
+  const [edit, setEdit] = useState(null);
   const [draft, setDraft] = useState({});
 
   const startEdit = (t) => {
@@ -333,17 +325,28 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
   const saveDefaults = () => {
     const tag = tags.find((t) => t.name === edit);
     if (!tag) return;
-    const cleaned = {};
-    Object.entries(draft).forEach(([k, v]) => {
-      if (v === "" || v === null || v === undefined) return;
-      cleaned[k] = k === "default_lots" || k === "reexecute_count" ? Number(v) : v;
-    });
+    const cleaned = { ...draft };
+    // coerce numbers
+    for (const k of [
+      "default_lots",
+      "reexecute_count",
+      "delay_between_legs_seconds",
+      "portfolio_reexec_safety_seconds",
+      "leg_reexec_safety_seconds",
+      "straddle_width_multiplier",
+    ]) {
+      if (cleaned[k] === "" || cleaned[k] === null || cleaned[k] === undefined) {
+        if (k in cleaned) delete cleaned[k];
+      } else if (cleaned[k] != null) {
+        cleaned[k] = Number(cleaned[k]);
+      }
+    }
     act(
       async () => {
         await api.saveTag({ ...tag, defaults: cleaned });
         if (refresh) await refresh();
       },
-      `Saved group defaults for ${edit}`
+      `Saved strategy settings for ${edit}`
     );
     setEdit(null);
   };
@@ -351,12 +354,12 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
   return (
     <div className="panel">
       <div className="panel-head">
-        <h2>Strategy Tags · Group Defaults</h2>
+        <h2>Strategy Tags · Master Settings</h2>
       </div>
       <div className="panel-body">
         <p className="hint" style={{ marginTop: 0 }}>
-          Set defaults once per strategy group — they cascade to every portfolio under that tag.
-          Use Apply to push onto existing inactive portfolios.
+          Edit flags, execution, tgt/SL, hedge, and monitoring here once — every portfolio under the
+          tag inherits them. Use Apply → All to push onto existing inactive portfolios.
         </p>
         <TableToolbar
           q={tq.q}
@@ -373,48 +376,66 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
                 <SortTh label="Max Profit" colKey="max_profit" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
                 <SortTh label="Max Loss" colKey="max_loss" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
                 <SortTh label="PnL" colKey="pnl" sortKey={tq.sortKey} sortDir={tq.sortDir} onSort={tq.toggleSort} />
-                <th>Group Defaults</th>
+                <th>Inherited Snapshot</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {tq.rows.map((t) => (
-                <tr key={t.name}>
-                  <td>
-                    <strong>{t.name}</strong>
-                  </td>
-                  <td className="mono tabular">{fmt(t.max_profit)}</td>
-                  <td className="mono tabular">{fmt(t.max_loss)}</td>
-                  <td className={`mono tabular ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
-                  <td className="mono" style={{ whiteSpace: "normal", maxWidth: 280 }}>
-                    {t.defaults?.target_value || "—"} / {t.defaults?.sl_value || "—"} ·{" "}
-                    {t.defaults?.product || "—"} · lots {t.defaults?.default_lots ?? "—"}
-                  </td>
-                  <td>
-                    <div className="actions-row">
-                      <button className="btn" onClick={() => startEdit(t)}>
-                        Edit Defaults
-                      </button>
-                      <button
-                        className="btn btn-primary"
-                        onClick={() =>
-                          act(() => api.applyTagDefaults(t.name), `Applied ${t.name} defaults`)
-                        }
-                      >
-                        Apply → All
-                      </button>
-                      <button
-                        className="btn btn-danger"
-                        onClick={() =>
-                          act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
-                        }
-                      >
-                        SqOff
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+              {tq.rows.map((t) => {
+                const d = t.defaults || {};
+                return (
+                  <tr key={t.name}>
+                    <td>
+                      <strong>{t.name}</strong>
+                    </td>
+                    <td className="mono tabular">{fmt(t.max_profit)}</td>
+                    <td className="mono tabular">{fmt(t.max_loss)}</td>
+                    <td className={`mono tabular ${pnlClass(t.pnl)}`}>{fmt(t.pnl)}</td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 320 }}>
+                      <span className="tag-chip">{d.product || "MIS"}</span>{" "}
+                      <span className="tag-chip">
+                        {d.target_value || "—"}/{d.sl_value || "—"}
+                      </span>{" "}
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        {[
+                          d.buy_trades_first && "BuyFirst",
+                          d.move_sl_to_cost && "SL→Cost",
+                          d.positional && "Pos",
+                          d.implied_future && "Impl",
+                          d.allow_far_strikes && "Far",
+                          d.premium_greek_legs && "Greek",
+                          !d.leg_sl_at_broker && "NoBrkSL",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="actions-row">
+                        <button className="btn btn-primary" onClick={() => startEdit(t)}>
+                          Edit Settings
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() =>
+                            act(() => api.applyTagDefaults(t.name), `Applied ${t.name} → all`)
+                          }
+                        >
+                          Apply → All
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          onClick={() =>
+                            act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
+                          }
+                        >
+                          SqOff
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {tq.total === 0 && (
                 <tr>
                   <td colSpan={6}>No strategy tags.</td>
@@ -424,45 +445,13 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh }) {
           </table>
         </div>
         {edit && (
-          <div className="group-defaults-editor">
-            <h3>Defaults for {edit}</h3>
-            <div className="grid-form">
-              {DEFAULT_TAG_FIELDS.map(([key, label, ph]) => (
-                <div className="field" key={key}>
-                  <label>{label}</label>
-                  <input
-                    placeholder={ph}
-                    value={draft[key] ?? ""}
-                    onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))}
-                  />
-                </div>
-              ))}
-              <div className="field">
-                <label>On Target</label>
-                <input
-                  placeholder="SqOff"
-                  value={draft.on_target ?? ""}
-                  onChange={(e) => setDraft((d) => ({ ...d, on_target: e.target.value }))}
-                />
-              </div>
-              <div className="field">
-                <label>On SL</label>
-                <input
-                  placeholder="SqOff"
-                  value={draft.on_sl ?? ""}
-                  onChange={(e) => setDraft((d) => ({ ...d, on_sl: e.target.value }))}
-                />
-              </div>
-            </div>
-            <div className="actions-row" style={{ marginTop: 10 }}>
-              <button type="button" className="btn btn-primary" onClick={saveDefaults}>
-                Save Group Defaults
-              </button>
-              <button type="button" className="btn" onClick={() => setEdit(null)}>
-                Cancel
-              </button>
-            </div>
-          </div>
+          <StrategyTagEditor
+            tagName={edit}
+            draft={draft}
+            setDraft={setDraft}
+            onSave={saveDefaults}
+            onCancel={() => setEdit(null)}
+          />
         )}
       </div>
     </div>

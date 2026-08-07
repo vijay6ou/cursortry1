@@ -424,15 +424,16 @@ def create_portfolio(config: PortfolioConfig):
 
 
 @router.post("/portfolios/{pid}/clone")
-def clone_portfolio(pid: str, body: PortfolioCloneRequest = PortfolioCloneRequest()):
+def clone_portfolio(pid: str, body: PortfolioCloneRequest | None = None):
     """Clone a portfolio, optionally retargeting symbol/index and applying group defaults."""
+    req = body or PortfolioCloneRequest()
     try:
         rt = engine.clone_portfolio(
             pid,
-            symbol=body.symbol,
-            name=body.name,
-            strategy_tag=body.strategy_tag,
-            apply_group_defaults=body.apply_group_defaults,
+            symbol=req.symbol,
+            name=req.name,
+            strategy_tag=req.strategy_tag,
+            apply_group_defaults=req.apply_group_defaults,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

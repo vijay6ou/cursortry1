@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api/client";
 import LegsDenseGrid from "./components/LegsDenseGrid";
+import { TagInheritanceSummary } from "./components/StrategyTagEditor";
 import PositionsPanel from "./components/PositionsPanel";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
@@ -16,15 +17,15 @@ const emptyLeg = (id = 1) => ({
   expiry: null,
   hedge_required: false,
   wait_and_trade: null,
-  target_type: "None",
-  target_value: null,
-  sl_type: "None",
-  sl_value: null,
+  target_type: "Premium",
+  target_value: "65%",
+  sl_type: "Premium",
+  sl_value: "125%",
   profit_lock: {},
   sl_trail: {},
   sl_wait_seconds: null,
-  on_target: "None",
-  on_sl: "None",
+  on_target: "SqOff_Current_Portfolio",
+  on_sl: "SqOff_Current_Portfolio",
   on_target_leg_id: null,
   on_sl_leg_id: null,
   target_portfolio_name: null,
@@ -188,7 +189,8 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [msg, setMsg] = useState(null);
   const [err, setErr] = useState(null);
-  const [editorTab, setEditorTab] = useState("legs");
+  const [editorTab, setEditorTab] = useState("entry");
+  const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
   const [partValue, setPartValue] = useState("1");
@@ -341,23 +343,92 @@ export default function App() {
     const d = tag?.defaults;
     if (!d) return cfg;
     const next = structuredClone(cfg);
-    if (d.product != null) next.product = d.product;
-    if (d.buy_trades_first != null) next.buy_trades_first = d.buy_trades_first;
-    if (d.tgt_sl_on_per_lot != null) next.tgt_sl_on_per_lot = d.tgt_sl_on_per_lot;
-    if (d.move_sl_to_cost != null) next.move_sl_to_cost = d.move_sl_to_cost;
-    if (d.positional != null) next.positional = d.positional;
-    if (d.allow_far_strikes != null) next.allow_far_strikes = d.allow_far_strikes;
-    if (d.legs_execution != null) next.legs_execution = d.legs_execution;
-    if (d.on_leg_fail != null) next.on_leg_fail = d.on_leg_fail;
-    if (d.default_lots != null) next.default_lots = d.default_lots;
-    if (d.start_time != null) next.start_time = d.start_time;
-    if (d.end_time != null) next.end_time = d.end_time;
-    if (d.sqoff_time != null) next.sqoff_time = d.sqoff_time;
-    if (d.entry_order_type != null) next.entry = { ...next.entry, order_type: d.entry_order_type };
-    if (d.exit_order_type != null) next.exit = { ...next.exit, order_type: d.exit_order_type };
-    if (d.execution_mode != null) next.entry = { ...next.entry, execution_mode: d.execution_mode };
-    if (d.reexecute_count != null)
-      next.other = { ...next.other, reexecute_count: d.reexecute_count };
+    const topKeys = [
+      "product",
+      "buy_trades_first",
+      "tgt_sl_on_per_lot",
+      "move_sl_to_cost",
+      "positional",
+      "allow_far_strikes",
+      "implied_future",
+      "premium_greek_legs",
+      "leg_sl_at_broker",
+      "trail_sl_only_after_move_to_cost",
+      "legs_execution",
+      "on_leg_fail",
+      "default_lots",
+      "start_time",
+      "end_time",
+      "sqoff_time",
+      "strike_selection",
+      "underlying",
+      "price_type",
+    ];
+    for (const k of topKeys) {
+      if (d[k] != null) next[k] = d[k];
+    }
+    next.entry = {
+      ...next.entry,
+      ...(d.entry_order_type != null ? { order_type: d.entry_order_type } : {}),
+      ...(d.execution_mode != null ? { execution_mode: d.execution_mode } : {}),
+    };
+    next.exit = {
+      ...next.exit,
+      ...(d.exit_order_type != null ? { order_type: d.exit_order_type } : {}),
+      ...(d.exit_sell_trades_first != null
+        ? { exit_sell_trades_first: d.exit_sell_trades_first }
+        : {}),
+      ...(d.on_complete_reexecute != null
+        ? { on_complete_reexecute: d.on_complete_reexecute }
+        : {}),
+    };
+    next.combined_target = {
+      ...next.combined_target,
+      ...(d.combined_target_type != null ? { target_type: d.combined_target_type } : {}),
+      ...(d.combined_target_value != null ? { target_value: d.combined_target_value } : {}),
+      ...(d.combined_on_target != null ? { on_target: d.combined_on_target } : {}),
+    };
+    next.combined_sl = {
+      ...next.combined_sl,
+      ...(d.combined_sl_type != null ? { sl_type: d.combined_sl_type } : {}),
+      ...(d.combined_sl_value != null ? { sl_value: d.combined_sl_value } : {}),
+      ...(d.combined_on_sl != null ? { on_sl: d.combined_on_sl } : {}),
+    };
+    next.extra = {
+      ...next.extra,
+      ...(d.combined_wait_and_trade != null
+        ? { combined_wait_and_trade: d.combined_wait_and_trade }
+        : {}),
+      ...(d.force_other_legs_on_wt != null
+        ? { force_other_legs_on_wt: d.force_other_legs_on_wt }
+        : {}),
+    };
+    next.range_breakout = {
+      ...next.range_breakout,
+      ...(d.range_breakout_enabled != null ? { enabled: d.range_breakout_enabled } : {}),
+    };
+    next.dynamic_hedge = {
+      ...next.dynamic_hedge,
+      ...(d.dynamic_hedge_enabled != null ? { enabled: d.dynamic_hedge_enabled } : {}),
+    };
+    const otherPatch = {};
+    for (const k of [
+      "reexecute_count",
+      "order_slicing",
+      "trail_wait_and_trade",
+      "straddle_width_multiplier",
+      "delay_between_legs_seconds",
+      "on_target_action_on",
+      "on_sl_action_on",
+      "portfolio_reexec_safety_seconds",
+      "leg_reexec_safety_seconds",
+      "leg_tgt_monitoring",
+      "leg_sl_monitoring",
+      "combined_monitoring",
+    ]) {
+      if (d[k] != null) otherPatch[k] = d[k];
+    }
+    next.other = { ...next.other, ...otherPatch };
     next.legs = (next.legs || []).map((leg) => ({
       ...leg,
       lots: d.default_lots != null ? d.default_lots : leg.lots,
@@ -725,13 +796,23 @@ export default function App() {
                     ))}
                   </select>
                 </Field>
-                <Field label="Default Lots">
+                <Field label="Lots">
                   <input
                     type="number"
                     min={1}
                     value={config.default_lots}
                     onChange={(e) => set("default_lots", Number(e.target.value))}
                   />
+                </Field>
+                <Field label="Strategy Tag">
+                  <select
+                    value={config.strategy_tag}
+                    onChange={(e) => onStrategyTagChange(e.target.value)}
+                  >
+                    {tags.map((t) => (
+                      <option key={t.name}>{t.name}</option>
+                    ))}
+                  </select>
                 </Field>
                 <Field label="Predefined Strategy">
                   <select
@@ -745,101 +826,43 @@ export default function App() {
                     ))}
                   </select>
                 </Field>
-                <Field label="Strike Selection">
-                  <select
-                    value={config.strike_selection}
-                    onChange={(e) => set("strike_selection", e.target.value)}
-                  >
-                    {(enums?.strike_selection || []).map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Underlying">
-                  <select value={config.underlying} onChange={(e) => set("underlying", e.target.value)}>
-                    {(enums?.underlying_types || []).map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Price Type">
-                  <select value={config.price_type} onChange={(e) => set("price_type", e.target.value)}>
-                    {(enums?.price_types || []).map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Strike Step">
-                  <input
-                    type="number"
-                    placeholder="auto"
-                    value={config.strike_step ?? ""}
-                    onChange={(e) =>
-                      set("strike_step", e.target.value === "" ? null : Number(e.target.value))
-                    }
-                  />
-                </Field>
-                <Field label="Product">
-                  <select value={config.product} onChange={(e) => set("product", e.target.value)}>
-                    {(enums?.products || []).map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Strategy Tag">
-                  <select
-                    value={config.strategy_tag}
-                    onChange={(e) => onStrategyTagChange(e.target.value)}
-                  >
-                    {tags.map((t) => (
-                      <option key={t.name}>{t.name}</option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Execution Mode">
-                  <select
-                    value={config.entry.execution_mode}
-                    onChange={(e) => set("entry.execution_mode", e.target.value)}
-                  >
-                    {(enums?.execution_modes || []).map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </Field>
               </div>
 
-              <div className="grid-form">
-                {[
-                  ["buy_trades_first", "Buy Trades First"],
-                  ["tgt_sl_on_per_lot", "Tgt/SL Per Lot"],
-                  ["move_sl_to_cost", "Move SL to Cost"],
-                  ["positional", "Positional Portfolio"],
-                  ["implied_future", "Implied Future"],
-                  ["allow_far_strikes", "Allow Far Strikes"],
-                  ["premium_greek_legs", "Premium / Greek Legs"],
-                  ["leg_sl_at_broker", "Leg SL at Broker"],
-                  ["trail_sl_only_after_move_to_cost", "Trail SL after Move to Cost"],
-                ].map(([key, label]) => (
-                  <Field key={key} label=" " className="checkbox">
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={!!config[key]}
-                        onChange={(e) => set(key, e.target.checked)}
-                      />
-                      {label}
-                    </label>
-                  </Field>
-                ))}
+              <TagInheritanceSummary
+                tag={tags.find((t) => t.name === config.strategy_tag)}
+                onEditTag={() => setTab("strategies")}
+              />
+
+              <LegsDenseGrid
+                legs={config.legs}
+                enums={enums}
+                updateLeg={updateLeg}
+                removeLeg={removeLeg}
+                addLeg={addLeg}
+              />
+
+              <div className="actions-row" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className={`btn ${showOverrides ? "btn-primary" : ""}`}
+                  onClick={() => setShowOverrides((v) => !v)}
+                >
+                  {showOverrides ? "Hide overrides" : "Customize overrides (optional)"}
+                </button>
+                <span className="hint-inline">
+                  Flags, execution, tgt/SL, hedge & monitoring come from the strategy tag above.
+                </span>
               </div>
 
+              {showOverrides && (
+                <div className="overrides-panel">
               <div className="drawer-tabs">
                 {[
-                  ["legs", "Legs"],
                   ["entry", "Execution Parameters"],
                   ["target", "Target / Stoploss"],
                   ["extra", "Range / Hedge / Extra"],
                   ["other", "Other / ReExecute / Monitoring"],
+                  ["flags", "Flags (override)"],
                 ].map(([id, label]) => (
                   <button
                     key={id}
@@ -850,105 +873,6 @@ export default function App() {
                   </button>
                 ))}
               </div>
-
-              {editorTab === "legs" && (
-                <div>
-                  <LegsDenseGrid
-                    legs={config.legs}
-                    enums={enums}
-                    updateLeg={updateLeg}
-                    removeLeg={removeLeg}
-                    addLeg={addLeg}
-                  />
-                  <div
-                    className="msg"
-                    style={{ marginTop: 12, background: "var(--accent-soft)" }}
-                  >
-                    <strong>Leg interconnection</strong>
-                    <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
-                      {config.legs.map((leg) => {
-                        const bits = [];
-                        if (leg.idle) bits.push("IDLE — waits for Execute_Leg");
-                        if (leg.wait_and_trade) bits.push(`W&T ${leg.wait_and_trade}`);
-                        if (leg.on_target && leg.on_target !== "None") {
-                          let t = `OnTarget → ${leg.on_target}`;
-                          if (leg.on_target_leg_id) t += ` #${leg.on_target_leg_id}`;
-                          if (
-                            leg.target_portfolio_name &&
-                            (leg.on_target.includes("Portfolio") ||
-                              leg.on_target.includes("ReEntry") ||
-                              leg.on_target.includes("ReExecute"))
-                          )
-                            t += ` (${leg.target_portfolio_name})`;
-                          bits.push(t);
-                        }
-                        if (leg.on_sl && leg.on_sl !== "None") {
-                          let t = `OnSL → ${leg.on_sl}`;
-                          if (leg.on_sl_leg_id) t += ` #${leg.on_sl_leg_id}`;
-                          if (leg.sl_portfolio_name) t += ` (${leg.sl_portfolio_name})`;
-                          bits.push(t);
-                        }
-                        if (leg.hedge_required) bits.push("needs Dynamic Hedge");
-                        return (
-                          <li key={leg.id}>
-                            <span className="mono">#{leg.id}</span> {leg.transaction}{" "}
-                            {leg.option_type} {leg.relative_strike}:{" "}
-                            {bits.length ? bits.join(" · ") : "no follow-up action"}
-                          </li>
-                        );
-                      })}
-                      {config.extra?.combined_wait_and_trade && (
-                        <li>
-                          Combined W&T {config.extra.combined_wait_and_trade} — portfolio waits
-                          before placing any legs
-                        </li>
-                      )}
-                      {config.move_sl_to_cost && (
-                        <li>Move SL to Cost armed on sibling legs after one SL hit</li>
-                      )}
-                    </ul>
-                  </div>
-                  <div className="grid-form" style={{ marginTop: 10 }}>
-                    {config.legs.map((leg, idx) => {
-                      const needsTgtPort =
-                        leg.on_target === "SqOff_Other_Portfolio" ||
-                        leg.on_target === "Execute_Other_Portfolio" ||
-                        leg.on_target === "ReEntry" ||
-                        leg.on_target === "ReExecuteLeg";
-                      const needsSlPort =
-                        leg.on_sl === "SqOff_Other_Portfolio" ||
-                        leg.on_sl === "Execute_Other_Portfolio";
-                      if (!needsTgtPort && !needsSlPort) return null;
-                      return (
-                        <React.Fragment key={`adv-${leg.id}`}>
-                          {needsTgtPort && (
-                            <Field label={`#${leg.id} On Target → Portfolio / Count`}>
-                              <input
-                                placeholder="portfolio name or max count"
-                                value={leg.target_portfolio_name || ""}
-                                onChange={(e) =>
-                                  updateLeg(idx, "target_portfolio_name", e.target.value || null)
-                                }
-                              />
-                            </Field>
-                          )}
-                          {needsSlPort && (
-                            <Field label={`#${leg.id} On SL → Portfolio`}>
-                              <input
-                                placeholder="exact portfolio name"
-                                value={leg.sl_portfolio_name || ""}
-                                onChange={(e) =>
-                                  updateLeg(idx, "sl_portfolio_name", e.target.value || null)
-                                }
-                              />
-                            </Field>
-                          )}
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
 
               {editorTab === "entry" && (
                 <div className="grid-form">
@@ -1382,6 +1306,38 @@ export default function App() {
                       <option>EntryPrice</option>
                     </select>
                   </Field>
+                </div>
+              )}
+
+              {editorTab === "flags" && (
+                <div className="grid-form">
+                  {[
+                    ["buy_trades_first", "Buy Trades First"],
+                    ["tgt_sl_on_per_lot", "Tgt/SL Per Lot"],
+                    ["move_sl_to_cost", "Move SL to Cost"],
+                    ["positional", "Positional Portfolio"],
+                    ["implied_future", "Implied Future"],
+                    ["allow_far_strikes", "Allow Far Strikes"],
+                    ["premium_greek_legs", "Premium / Greek Legs"],
+                    ["leg_sl_at_broker", "Leg SL at Broker"],
+                    ["trail_sl_only_after_move_to_cost", "Trail SL after Move to Cost"],
+                  ].map(([key, label]) => (
+                    <Field key={key} label=" " className="checkbox">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={!!config[key]}
+                          onChange={(e) => set(key, e.target.checked)}
+                        />
+                        {label}
+                      </label>
+                    </Field>
+                  ))}
+                  <p className="hint">
+                    Prefer editing these on the Strategy Tag. Overrides here apply only to this portfolio.
+                  </p>
+                </div>
+              )}
                 </div>
               )}
             </div>

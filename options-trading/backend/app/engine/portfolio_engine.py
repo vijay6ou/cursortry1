@@ -77,6 +77,12 @@ class PortfolioEngine:
                     product="MIS",
                     buy_trades_first=True,
                     tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=False,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
                     legs_execution="Parallel",
                     on_leg_fail="ExitPlacedLegs",
                     start_time="09:20:00",
@@ -89,8 +95,8 @@ class PortfolioEngine:
                     target_value="65%",
                     sl_type="Premium",
                     sl_value="125%",
-                    on_target="SqOff",
-                    on_sl="SqOff",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
                     reexecute_count=3,
                 ),
             ),
@@ -101,6 +107,12 @@ class PortfolioEngine:
                     product="MIS",
                     buy_trades_first=True,
                     tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=False,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
                     start_time="09:20:00",
                     end_time="15:15:00",
                     sqoff_time="15:20:00",
@@ -110,8 +122,8 @@ class PortfolioEngine:
                     target_value="30%",
                     sl_type="Premium",
                     sl_value="60%",
-                    on_target="SqOff",
-                    on_sl="SqOff",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
                     reexecute_count=5,
                 ),
             ),
@@ -120,9 +132,14 @@ class PortfolioEngine:
                 max_loss=15000,
                 defaults=StrategyGroupDefaults(
                     product="NRML",
-                    positional=True,
                     buy_trades_first=True,
                     tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=True,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
                     start_time="09:20:00",
                     end_time="15:20:00",
                     sqoff_time="15:25:00",
@@ -132,8 +149,8 @@ class PortfolioEngine:
                     target_value="80%",
                     sl_type="Premium",
                     sl_value="150%",
-                    on_target="SqOff",
-                    on_sl="SqOff",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
                     reexecute_count=1,
                 ),
             ),
@@ -254,6 +271,23 @@ class PortfolioEngine:
         """Cascade strategy-tag group defaults onto a portfolio config (in place)."""
         from datetime import time as time_cls
 
+        from app.core.enums import (
+            LegsExecution,
+            MonitoringType,
+            OnAction,
+            OnLegFail,
+            OnSLActionOn,
+            OnTargetActionOn,
+            OrderSlicing,
+            OrderType,
+            PortfolioExecutionMode,
+            PriceType,
+            Product,
+            StrikeSelection,
+            TargetSLType,
+            UnderlyingType,
+        )
+
         tag = self.strategies.get(config.strategy_tag)
         if not tag or not tag.defaults:
             return config
@@ -268,21 +302,46 @@ class PortfolioEngine:
                 parts.append(0)
             return time_cls(parts[0], parts[1], parts[2])
 
+        def _enum(enum_cls, value):
+            if value is None:
+                return None
+            if isinstance(value, enum_cls):
+                return value
+            try:
+                return enum_cls(value)
+            except Exception:
+                # try by name
+                try:
+                    return enum_cls[str(value)]
+                except Exception:
+                    return value
+
         if "product" in data:
-            config.product = data["product"]
+            config.product = _enum(Product, data["product"])
+        if "legs_execution" in data:
+            config.legs_execution = _enum(LegsExecution, data["legs_execution"])
+        if "on_leg_fail" in data:
+            config.on_leg_fail = _enum(OnLegFail, data["on_leg_fail"])
+        if "strike_selection" in data:
+            config.strike_selection = _enum(StrikeSelection, data["strike_selection"])
+        if "underlying" in data:
+            config.underlying = _enum(UnderlyingType, data["underlying"])
+        if "price_type" in data:
+            config.price_type = _enum(PriceType, data["price_type"])
+
         for bool_key in (
             "buy_trades_first",
             "tgt_sl_on_per_lot",
             "move_sl_to_cost",
             "positional",
             "allow_far_strikes",
+            "implied_future",
+            "premium_greek_legs",
+            "leg_sl_at_broker",
+            "trail_sl_only_after_move_to_cost",
         ):
             if bool_key in data:
-                setattr(config, bool_key, data[bool_key])
-        if "legs_execution" in data:
-            config.legs_execution = data["legs_execution"]
-        if "on_leg_fail" in data:
-            config.on_leg_fail = data["on_leg_fail"]
+                setattr(config, bool_key, bool(data[bool_key]))
         if "default_lots" in data:
             config.default_lots = int(data["default_lots"])
         if "start_time" in data:
@@ -291,30 +350,78 @@ class PortfolioEngine:
             config.end_time = _parse_time(data["end_time"])
         if "sqoff_time" in data:
             config.sqoff_time = _parse_time(data["sqoff_time"])
+
         if "entry_order_type" in data:
-            config.entry.order_type = data["entry_order_type"]
+            config.entry.order_type = _enum(OrderType, data["entry_order_type"])
         if "exit_order_type" in data:
-            config.exit.order_type = data["exit_order_type"]
+            config.exit.order_type = _enum(OrderType, data["exit_order_type"])
         if "execution_mode" in data:
-            config.entry.execution_mode = data["execution_mode"]
+            config.entry.execution_mode = _enum(PortfolioExecutionMode, data["execution_mode"])
+        if "exit_sell_trades_first" in data:
+            config.exit.exit_sell_trades_first = bool(data["exit_sell_trades_first"])
+        if "on_complete_reexecute" in data:
+            config.exit.on_complete_reexecute = bool(data["on_complete_reexecute"])
+
+        if "combined_target_type" in data:
+            config.combined_target.target_type = _enum(TargetSLType, data["combined_target_type"])
+        if "combined_target_value" in data:
+            config.combined_target.target_value = data["combined_target_value"]
+        if "combined_on_target" in data:
+            config.combined_target.on_target = _enum(OnAction, data["combined_on_target"])
+        if "combined_sl_type" in data:
+            config.combined_sl.sl_type = _enum(TargetSLType, data["combined_sl_type"])
+        if "combined_sl_value" in data:
+            config.combined_sl.sl_value = data["combined_sl_value"]
+        if "combined_on_sl" in data:
+            config.combined_sl.on_sl = _enum(OnAction, data["combined_on_sl"])
+
+        if "combined_wait_and_trade" in data:
+            config.extra.combined_wait_and_trade = data["combined_wait_and_trade"]
+        if "force_other_legs_on_wt" in data:
+            config.extra.force_other_legs_on_wt = bool(data["force_other_legs_on_wt"])
+        if "range_breakout_enabled" in data:
+            config.range_breakout.enabled = bool(data["range_breakout_enabled"])
+        if "dynamic_hedge_enabled" in data:
+            config.dynamic_hedge.enabled = bool(data["dynamic_hedge_enabled"])
+
         if "reexecute_count" in data:
             config.other.reexecute_count = int(data["reexecute_count"])
         if "order_slicing" in data:
-            config.other.order_slicing = data["order_slicing"]
+            config.other.order_slicing = _enum(OrderSlicing, data["order_slicing"])
+        if "trail_wait_and_trade" in data:
+            config.other.trail_wait_and_trade = bool(data["trail_wait_and_trade"])
+        if "straddle_width_multiplier" in data and data["straddle_width_multiplier"] is not None:
+            config.other.straddle_width_multiplier = float(data["straddle_width_multiplier"])
+        if "delay_between_legs_seconds" in data:
+            config.other.delay_between_legs_seconds = float(data["delay_between_legs_seconds"])
+        if "on_target_action_on" in data:
+            config.other.on_target_action_on = _enum(OnTargetActionOn, data["on_target_action_on"])
+        if "on_sl_action_on" in data:
+            config.other.on_sl_action_on = _enum(OnSLActionOn, data["on_sl_action_on"])
+        if "portfolio_reexec_safety_seconds" in data:
+            config.other.portfolio_reexec_safety_seconds = float(data["portfolio_reexec_safety_seconds"])
+        if "leg_reexec_safety_seconds" in data:
+            config.other.leg_reexec_safety_seconds = float(data["leg_reexec_safety_seconds"])
+        if "leg_tgt_monitoring" in data:
+            config.other.leg_tgt_monitoring = _enum(MonitoringType, data["leg_tgt_monitoring"])
+        if "leg_sl_monitoring" in data:
+            config.other.leg_sl_monitoring = _enum(MonitoringType, data["leg_sl_monitoring"])
+        if "combined_monitoring" in data:
+            config.other.combined_monitoring = _enum(MonitoringType, data["combined_monitoring"])
 
         for leg in config.legs:
             if "target_type" in data:
-                leg.target_type = data["target_type"]
+                leg.target_type = _enum(TargetSLType, data["target_type"])
             if "target_value" in data:
                 leg.target_value = data["target_value"]
             if "sl_type" in data:
-                leg.sl_type = data["sl_type"]
+                leg.sl_type = _enum(TargetSLType, data["sl_type"])
             if "sl_value" in data:
                 leg.sl_value = data["sl_value"]
             if "on_target" in data:
-                leg.on_target = data["on_target"]
+                leg.on_target = _enum(OnAction, data["on_target"])
             if "on_sl" in data:
-                leg.on_sl = data["on_sl"]
+                leg.on_sl = _enum(OnAction, data["on_sl"])
             if "default_lots" in data:
                 leg.lots = int(data["default_lots"])
         return config

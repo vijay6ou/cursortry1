@@ -835,3 +835,44 @@ th.sorted {
     grid-template-columns: repeat(3, minmax(140px, 1fr));
   }
 }
+
+
+.tag-inherit {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(15, 107, 76, 0.06);
+}
+.tag-inherit-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tag-chip {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-solid);
+  font-size: 0.72rem;
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.tag-chip.flag {
+  color: var(--accent);
+  border-color: rgba(15, 107, 76, 0.3);
+}
+.overrides-panel {
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--surface-solid);
+}
