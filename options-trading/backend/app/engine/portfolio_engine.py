@@ -534,7 +534,8 @@ class PortfolioEngine:
             if "_REX" in rt.config.name and not rt.config.name.endswith("_REX"):
                 pass  # allow
             now = self.now()
-            if not self._day_allowed(rt.config, now):
+            # Manual/API Execute always allowed (testing); scheduled runs respect run_on_days
+            if not manual and not self._day_allowed(rt.config, now):
                 rt.messages.append("Not scheduled to run today")
                 rt.status = PortfolioStatus.FAILED
                 return rt
@@ -738,6 +739,11 @@ class PortfolioEngine:
         cfg = rt.config
         mode = cfg.entry.execution_mode
         t = now.time()
+
+        # Gate new auto entries by run_on_days only — do not fail; wait for an allowed day.
+        # Active portfolios are handled elsewhere and must not be failed on day change.
+        if not self._day_allowed(cfg, now):
+            return
 
         if cfg.start_time and t < cfg.start_time:
             return
@@ -2268,9 +2274,16 @@ class PortfolioEngine:
         return True
 
     def _day_allowed(self, cfg: PortfolioConfig, now: datetime) -> bool:
-        if now.weekday() > 4:
+        """True if today is in cfg.run_on_days. Empty run_on_days → allow all days.
+        Weekends are not hard-rejected; they simply fail the membership check unless
+        run_on_days is empty (Sat/Sun are absent from DAY_MAP / DayOfWeek).
+        """
+        if not cfg.run_on_days:
+            return True
+        day = DAY_MAP.get(now.weekday())
+        if day is None:
             return False
-        return DAY_MAP[now.weekday()] in cfg.run_on_days
+        return day in cfg.run_on_days
 
     def _premium_better_or_equal(self, current: float, entry: float) -> bool:
         # credit (neg): current <= entry is better (more credit). Doc says entry 200 debit executes if current 200 getting better lower.
