@@ -16,13 +16,17 @@ from app.engine.strategies import STRATEGY_DESCRIPTIONS, build_strategy_legs
 from app.market.instruments import UNDERLYINGS, instrument_master
 from app.models.schemas import (
     ApiResponse,
+    Order,
     PartEntryExitRequest,
     PortfolioCloneRequest,
     PositionActionRequest,
     PortfolioConfig,
+    QuickTradeRequest,
     StrategyTag,
     UserAccount,
 )
+from app.core.enums import OptionType, OrderType, Product, TransactionType
+from app.market.greeks import atm_strike, bs_greeks
 
 router = APIRouter()
 
@@ -203,11 +207,40 @@ def get_strikes(symbol: str, depth: int = 20, strike_step: Optional[float] = Non
     }
 
 
+def _enrich_chain_row(
+    *,
+    row: dict,
+    spot: float,
+    expiry: date,
+) -> dict:
+    """Attach Black–Scholes greeks from LTP (works for SIM + LIVE)."""
+    premium = float(row.get("ltp") or 0)
+    is_call = str(row.get("type") or "").upper() == "CE"
+    strike = float(row.get("strike") or 0)
+    try:
+        g = bs_greeks(spot, strike, expiry, max(premium, 0.05), is_call)
+        row["delta"] = round(g.delta, 4)
+        row["gamma"] = round(g.gamma, 6)
+        row["theta"] = round(g.theta, 4)
+        row["vega"] = round(g.vega, 4)
+        row["iv"] = round(g.iv * 100, 2)  # percent
+    except Exception:
+        row.setdefault("delta", 0)
+        row.setdefault("gamma", 0)
+        row.setdefault("theta", 0)
+        row.setdefault("vega", 0)
+        row.setdefault("iv", 0)
+    return row
+
+
 @router.get("/market/chain/{symbol}")
 def option_chain(symbol: str, expiry: Optional[str] = None):
     if symbol not in UNDERLYINGS:
         raise HTTPException(404, "Unknown symbol")
     settings = get_settings()
+    meta = UNDERLYINGS[symbol]
+    step = float(meta.get("strike_step") or 50)
+    lot_size = int(meta.get("lot_size") or 1)
     snap = market_data.snapshot(symbol)
     if settings.is_live:
         from app.brokers.jainam_xts import SEGMENT_CODE
@@ -223,7 +256,8 @@ def option_chain(symbol: str, expiry: Optional[str] = None):
         if not exps:
             raise HTTPException(400, "No live expiries — refresh instrument master after login")
         exp = date.fromisoformat(expiry) if expiry else exps[0]
-        strikes = live_instruments.strikes(symbol, exp, snap.spot, depth=12)
+        spot = float(live_market.get_spot(symbol) or snap.spot or 0)
+        strikes = live_instruments.strikes(symbol, exp, spot, depth=15)
         watch = []
         meta_rows = []
         for strike in strikes:
@@ -253,52 +287,67 @@ def option_chain(symbol: str, expiry: Optional[str] = None):
                 live_market.quote_by_id(inst.exchange_instrument_id)
                 or live_market.quote(inst.trading_symbol)
             )
-            rows.append(
-                {
-                    "trading_symbol": inst.trading_symbol,
-                    "strike": strike,
-                    "type": opt,
-                    "ltp": q.ltp if q else 0,
-                    "bid": q.bid if q else 0,
-                    "ask": q.ask if q else 0,
-                    "oi": q.oi if q else 0,
-                    "volume": q.volume if q else 0,
-                    "exchange_instrument_id": inst.exchange_instrument_id,
-                }
-            )
+            row = {
+                "trading_symbol": inst.trading_symbol,
+                "strike": strike,
+                "type": opt,
+                "ltp": q.ltp if q else 0,
+                "bid": q.bid if q else 0,
+                "ask": q.ask if q else 0,
+                "oi": q.oi if q else 0,
+                "volume": q.volume if q else 0,
+                "exchange_instrument_id": inst.exchange_instrument_id,
+                "lot_size": getattr(inst, "lot_size", None) or lot_size,
+            }
+            rows.append(_enrich_chain_row(row=row, spot=spot, expiry=exp))
         rows.sort(key=lambda r: (r["strike"], r["type"]))
+        atm = atm_strike(spot, step)
         return {
             "symbol": symbol,
             "expiry": exp.isoformat(),
-            "spot": live_market.get_spot(symbol),
+            "spot": spot,
             "future": live_market.get_future(symbol),
+            "atm": atm,
+            "strike_step": step,
+            "lot_size": lot_size,
             "chain": rows,
         }
 
     exp = date.fromisoformat(expiry) if expiry else instrument_master.expiries(symbol)[0]
+    spot = float(snap.spot or 0)
     rows = []
     for tsym, q in snap.quotes.items():
         inst = instrument_master.get(tsym)
         if not inst or inst.expiry != exp or inst.instrument_type not in ("CE", "PE"):
             continue
-        rows.append(
-            {
-                "trading_symbol": tsym,
-                "strike": inst.strike,
-                "type": inst.instrument_type,
-                "ltp": q.ltp,
-                "bid": q.bid,
-                "ask": q.ask,
-                "oi": q.oi,
-                "volume": q.volume,
-            }
-        )
+        iid = None
+        try:
+            iid = int(inst.token) if str(inst.token).isdigit() else None
+        except Exception:
+            iid = None
+        row = {
+            "trading_symbol": tsym,
+            "strike": inst.strike,
+            "type": inst.instrument_type,
+            "ltp": q.ltp,
+            "bid": q.bid,
+            "ask": q.ask,
+            "oi": q.oi,
+            "volume": q.volume,
+            "exchange_instrument_id": iid,
+            "lot_size": inst.lot_size or lot_size,
+        }
+        rows.append(_enrich_chain_row(row=row, spot=spot, expiry=exp))
     rows.sort(key=lambda r: (r["strike"], r["type"]))
+    atm = atm_strike(spot, step)
     return {
         "symbol": symbol,
         "expiry": exp.isoformat(),
-        "spot": snap.spot,
+        "spot": spot,
         "future": snap.future,
+        "atm": atm,
+        "strike_step": step,
+        "lot_size": lot_size,
         "chain": rows,
     }
 
@@ -559,6 +608,77 @@ def part_entry_exit(req: PartEntryExitRequest):
 @router.get("/orders")
 def list_orders(portfolio_id: Optional[str] = None):
     return [o.model_dump(mode="json") for o in broker.list_orders(portfolio_id)]
+
+
+@router.post("/orders/quick")
+def quick_trade(req: QuickTradeRequest):
+    """Place one or many option legs from the Option Chain."""
+    settings = get_settings()
+    if not req.legs:
+        raise HTTPException(400, "No legs to place")
+    if req.symbol not in UNDERLYINGS:
+        raise HTTPException(404, "Unknown symbol")
+    mult = max(1, int(req.lot_multiplier or 1))
+    meta = UNDERLYINGS[req.symbol]
+    lot_size = int(meta.get("lot_size") or 1)
+    exchange = meta["exchange"]
+    product = Product.NRML if str(req.product).upper() != "MIS" else Product.MIS
+
+    if settings.is_live:
+        phrase = settings.live_confirm_phrase
+        if req.confirm != phrase:
+            raise HTTPException(
+                400,
+                f"LIVE quick trade requires confirm='{phrase}'",
+            )
+        from app.brokers.jainam_xts import jainam_broker, jainam_client
+
+        if not jainam_client.interactive_logged_in:
+            raise HTTPException(400, "Not logged in to Jainam — Go LIVE + Login first")
+
+    results = []
+    for i, leg in enumerate(req.legs):
+        side = str(leg.transaction or "").upper()
+        if side not in ("BUY", "SELL"):
+            raise HTTPException(400, f"Invalid transaction on leg {i}: {leg.transaction}")
+        opt = str(leg.option_type or "").upper()
+        if opt not in ("CE", "PE"):
+            raise HTTPException(400, f"Invalid option_type on leg {i}")
+        lots = max(1, int(leg.lots or 1)) * mult
+        qty = lots * lot_size
+        tsym = leg.trading_symbol
+        order = Order(
+            portfolio_id="CHAIN",
+            portfolio_name=f"Chain {req.symbol}",
+            leg_id=i + 1,
+            exchange=exchange,
+            trading_symbol=tsym,
+            transaction=TransactionType.BUY if side == "BUY" else TransactionType.SELL,
+            option_type=OptionType.CE if opt == "CE" else OptionType.PE,
+            product=product,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            strategy_tag="CHAIN",
+        )
+        if settings.is_live:
+            from app.brokers.jainam_xts import jainam_broker
+
+            iid = leg.exchange_instrument_id
+            if iid:
+                jainam_broker.register_instrument(tsym, int(iid))
+            placed = jainam_broker.place_order(order)
+        else:
+            placed = broker.place_order(order)
+        results.append(placed.model_dump(mode="json"))
+
+        ok = all(str(r.get("status") or "").upper() != "REJECTED" for r in results)
+    return {
+        "ok": ok,
+        "count": len(results),
+        "lot_multiplier": mult,
+        "lot_size": lot_size,
+        "orders": results,
+    }
 
 
 @router.post("/orders/{order_id}/cancel")

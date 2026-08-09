@@ -3,6 +3,7 @@ import { api } from "./api/client";
 import LegsDenseGrid from "./components/LegsDenseGrid";
 import { TagInheritanceSummary } from "./components/StrategyTagEditor";
 import PositionsPanel from "./components/PositionsPanel";
+import OptionChainPanel from "./components/OptionChainPanel";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
 
@@ -1614,135 +1615,24 @@ export default function App() {
         />
       )}
 
-      {tab === "chain" && <OptionChain underlyings={underlyings} />}
-    </div>
-  );
-}
-
-function OptionChain({ underlyings }) {
-  const [symbol, setSymbol] = useState("NIFTY");
-  const [expiry, setExpiry] = useState("");
-  const [expiries, setExpiries] = useState([]);
-  const [chain, setChain] = useState(null);
-
-  useEffect(() => {
-    api.expiries(symbol).then((ex) => {
-      setExpiries(ex);
-      setExpiry(ex[0]);
-    });
-  }, [symbol]);
-
-  useEffect(() => {
-    if (!expiry) return;
-    const load = () => api.chain(symbol, expiry).then(setChain).catch(() => {});
-    load();
-    const id = setInterval(load, 1500);
-    return () => clearInterval(id);
-  }, [symbol, expiry]);
-
-  const strikes = useMemo(() => {
-    if (!chain) return [];
-    const map = new Map();
-    for (const row of chain.chain) {
-      if (!map.has(row.strike)) map.set(row.strike, { strike: row.strike });
-      map.get(row.strike)[row.type] = row;
-    }
-    return [...map.values()].map((r) => ({
-      ...r,
-      ce_ltp: r.CE?.ltp,
-      pe_ltp: r.PE?.ltp,
-    }));
-  }, [chain]);
-
-  const tq = useTableQuery(strikes, {
-    searchKeys: ["strike", "ce_ltp", "pe_ltp"],
-    defaultSort: "strike",
-    defaultDir: "asc",
-  });
-
-  return (
-    <div className="panel">
-      <div className="panel-head">
-        <h2>Option Chain</h2>
-        <div className="actions-row">
-          <select value={symbol} onChange={(e) => setSymbol(e.target.value)}>
-            {underlyings.map((u) => (
-              <option key={u.symbol} value={u.symbol}>
-                {u.symbol}
-              </option>
-            ))}
-          </select>
-          <select value={expiry} onChange={(e) => setExpiry(e.target.value)}>
-            {expiries.map((e) => (
-              <option key={e} value={e}>
-                {e}
-              </option>
-            ))}
-          </select>
-          {chain && (
-            <span className="pill">
-              Spot <strong>{fmt(chain.spot)}</strong>
-            </span>
-          )}
-        </div>
-      </div>
-      <div className="panel-body">
-        <TableToolbar
-          q={tq.q}
-          setQ={tq.setQ}
-          placeholder="Filter strike / LTP…"
-          shown={tq.rows.length}
-          total={tq.total}
+      {tab === "chain" && (
+        <OptionChainPanel
+          underlyings={underlyings}
+          isLive={
+            !!(conn?.is_live || conn?.connection_state === "LIVE" || broker?.trading_mode === "LIVE")
+          }
+          onNotify={({ ok, text }) => {
+            if (ok) {
+              setMsg(text);
+              setErr(null);
+              api.orders().then(setOrders).catch(() => {});
+              api.positions().then(setPositions).catch(() => {});
+            } else {
+              setErr(text);
+            }
+          }}
         />
-        <div className="table-wrap" style={{ maxHeight: 520 }}>
-          <table className="dense-table">
-            <thead>
-              <tr>
-                <SortTh
-                  label="CE LTP"
-                  colKey="ce_ltp"
-                  sortKey={tq.sortKey}
-                  sortDir={tq.sortDir}
-                  onSort={tq.toggleSort}
-                />
-                <th>CE Bid</th>
-                <th>CE Ask</th>
-                <SortTh
-                  label="Strike"
-                  colKey="strike"
-                  sortKey={tq.sortKey}
-                  sortDir={tq.sortDir}
-                  onSort={tq.toggleSort}
-                />
-                <th>PE Bid</th>
-                <th>PE Ask</th>
-                <SortTh
-                  label="PE LTP"
-                  colKey="pe_ltp"
-                  sortKey={tq.sortKey}
-                  sortDir={tq.sortDir}
-                  onSort={tq.toggleSort}
-                />
-              </tr>
-            </thead>
-            <tbody>
-              {tq.rows.map((r) => (
-                <tr key={r.strike}>
-                  <td className="mono">{fmt(r.CE?.ltp)}</td>
-                  <td className="mono">{fmt(r.CE?.bid)}</td>
-                  <td className="mono">{fmt(r.CE?.ask)}</td>
-                  <td className="mono" style={{ fontWeight: 700 }}>
-                    {r.strike}
-                  </td>
-                  <td className="mono">{fmt(r.PE?.bid)}</td>
-                  <td className="mono">{fmt(r.PE?.ask)}</td>
-                  <td className="mono">{fmt(r.PE?.ltp)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      )}
     </div>
   );
 }

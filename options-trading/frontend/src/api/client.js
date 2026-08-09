@@ -81,6 +81,11 @@ export const api = {
     req(`/api/orders${pid ? `?portfolio_id=${pid}` : ""}`),
   cancelOrder: (id) => req(`/api/orders/${id}/cancel`, { method: "POST" }),
   orderMarket: (id) => req(`/api/orders/${id}/market`, { method: "POST" }),
+  quickTrade: (body) =>
+    req("/api/orders/quick", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   positions: (pid) =>
     req(`/api/positions${pid ? `?portfolio_id=${pid}` : ""}`),
   enums: () => req("/api/meta/enums"),

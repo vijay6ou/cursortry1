@@ -896,3 +896,172 @@ th.sorted {
   padding: 7px 8px;
   background: var(--surface-solid);
 }
+
+/* —— Option Chain —— */
+.chain-panel .chain-controls {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.chain-lots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--ink-soft);
+}
+.chain-lots input {
+  width: 64px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--surface-solid);
+}
+.chain-spot-pill strong {
+  font-variant-numeric: tabular-nums;
+}
+.chain-col-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.chain-col-picker .chip {
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.chain-col-picker .chip.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(15, 107, 76, 0.35);
+  font-weight: 600;
+}
+.chain-table-wrap {
+  max-height: min(62vh, 640px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.chain-table .strike-col {
+  text-align: center;
+  min-width: 88px;
+  background: rgba(28, 36, 28, 0.03);
+  font-weight: 700;
+}
+.chain-table .act-col {
+  width: 64px;
+  text-align: center;
+}
+.chain-table .ce-col {
+  color: var(--ink);
+}
+.chain-table tbody tr.atm-row {
+  background: linear-gradient(
+    90deg,
+    rgba(15, 107, 76, 0.1),
+    rgba(196, 92, 38, 0.08)
+  );
+  box-shadow: inset 0 0 0 1px rgba(15, 107, 76, 0.22);
+}
+.chain-table tbody tr.atm-row .strike-col {
+  background: rgba(15, 107, 76, 0.12);
+}
+.strike-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  line-height: 1.15;
+}
+.strike-val {
+  font-weight: 700;
+}
+.atm-spot {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: 0.01em;
+}
+.atm-spot::before {
+  content: "● ";
+  font-size: 0.55rem;
+  vertical-align: middle;
+}
+.chain-bs {
+  display: inline-flex;
+  gap: 3px;
+}
+.chain-bs .bs {
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-solid);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.chain-bs .bs.buy {
+  color: var(--ok);
+}
+.chain-bs .bs.sell {
+  color: var(--danger);
+}
+.chain-bs .bs.sel {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+  background: var(--accent-soft);
+}
+.chain-bs .bs:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.chain-basket {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 252, 245, 0.7);
+}
+.chain-basket-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.chain-basket-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chain-basket-list li {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--surface-solid);
+  border: 1px solid var(--line);
+  font-size: 0.82rem;
+}
+.chain-basket-list .linkish {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  text-decoration: underline;
+  padding: 0;
+  font-size: 0.75rem;
+}
+.muted {
+  color: var(--muted);
+}
+

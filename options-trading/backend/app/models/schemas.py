@@ -595,6 +595,27 @@ class PortfolioCloneRequest(BaseModel):
     apply_group_defaults: bool = True
 
 
+class QuickTradeLeg(BaseModel):
+    trading_symbol: str
+    transaction: str  # BUY | SELL
+    option_type: str  # CE | PE
+    strike: float
+    lots: int = 1
+    exchange_instrument_id: Optional[int] = None
+    exchange: Optional[str] = None
+
+
+class QuickTradeRequest(BaseModel):
+    """Place one or more option legs from the Option Chain (SIM or LIVE)."""
+
+    symbol: str
+    expiry: str  # ISO date
+    legs: list[QuickTradeLeg]
+    lot_multiplier: int = 1  # multiplies each leg.lots
+    product: str = "NRML"
+    confirm: Optional[str] = None  # required for LIVE
+
+
 class ApiResponse(BaseModel):
     ok: bool = True
     message: str = ""
