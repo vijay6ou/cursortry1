@@ -170,5 +170,84 @@ class SimulatorBroker:
         with self._lock:
             return key in self.positions and self.positions[key].qty > 0
 
+    def _resolve_part_qty(self, open_qty: int, value: str, action: str) -> int:
+        raw = (value or "").strip()
+        if raw.endswith("%"):
+            pct = float(raw[:-1] or 0)
+            qty = int(round(open_qty * pct / 100.0))
+        else:
+            qty = int(float(raw or 0))
+        if action == "exit":
+            return max(0, min(open_qty, qty))
+        return max(0, qty)
+
+    def adjust_position(
+        self,
+        *,
+        trading_symbol: str,
+        action: str,
+        value: str = "100%",
+        portfolio_id: str | None = None,
+    ) -> dict:
+        """part_exit / part_entry / squareoff against simulator positions (incl. CHAIN)."""
+        from app.core.enums import OptionType, Product
+        from app.core.enums import Exchange as Ex
+
+        positions = self.list_positions(portfolio_id)
+        pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
+        if not pos and not portfolio_id:
+            pos = next(
+                (p for p in self.list_positions() if p.trading_symbol == trading_symbol),
+                None,
+            )
+        if not pos:
+            raise ValueError(f"No open position for {trading_symbol}")
+
+        open_qty = abs(int(pos.qty))
+        if action == "squareoff":
+            qty = open_qty
+            side = (
+                TransactionType.SELL
+                if pos.transaction == TransactionType.BUY
+                else TransactionType.BUY
+            )
+        elif action == "part_exit":
+            qty = self._resolve_part_qty(open_qty, value, "exit")
+            side = (
+                TransactionType.SELL
+                if pos.transaction == TransactionType.BUY
+                else TransactionType.BUY
+            )
+        elif action == "part_entry":
+            qty = self._resolve_part_qty(open_qty, value, "entry")
+            side = pos.transaction
+        else:
+            raise ValueError(f"Unknown action {action}")
+        if qty <= 0:
+            raise ValueError("Quantity resolved to 0")
+
+        order = Order(
+            portfolio_id=pos.portfolio_id or "CHAIN",
+            portfolio_name=pos.portfolio_name or trading_symbol,
+            leg_id=pos.leg_id or 0,
+            exchange=pos.exchange if isinstance(pos.exchange, Ex) else Ex.NSEFO,
+            trading_symbol=trading_symbol,
+            transaction=side,
+            option_type=pos.option_type or OptionType.CE,
+            product=pos.product or Product.NRML,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            is_exit=action in ("part_exit", "squareoff"),
+            strategy_tag=pos.strategy_tag or "CHAIN",
+        )
+        placed = self.place_order(order)
+        return {
+            "ok": placed.status != OrderStatus.REJECTED,
+            "order": placed.model_dump(mode="json"),
+            "action": action,
+            "qty": qty,
+            "side": side.value,
+        }
+
 
 broker = SimulatorBroker()

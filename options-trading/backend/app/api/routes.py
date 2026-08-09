@@ -739,25 +739,42 @@ def position_action(req: PositionActionRequest):
         except Exception as e:
             raise HTTPException(400, str(e))
 
-    # SIM path — use engine when portfolio exists
-    if not settings.is_live and req.portfolio_id and req.portfolio_id != "LIVE":
-        try:
-            if action == "squareoff":
-                if req.leg_id is not None:
+    # SIM path — engine portfolio legs when the portfolio exists
+    if not settings.is_live and req.portfolio_id and req.portfolio_id not in ("LIVE", "CHAIN"):
+        if req.portfolio_id in getattr(engine, "portfolios", {}):
+            try:
+                if action == "squareoff":
+                    if req.leg_id is not None:
+                        return engine.part_entry_exit(
+                            req.portfolio_id, req.leg_id, "100%", "exit"
+                        ).model_dump(mode="json")
+                    return engine.square_off(req.portfolio_id, "Position SqOff").model_dump(
+                        mode="json"
+                    )
+                if action in ("part_exit", "part_entry"):
                     return engine.part_entry_exit(
-                        req.portfolio_id, req.leg_id, "100%", "exit"
+                        req.portfolio_id,
+                        req.leg_id,
+                        req.value,
+                        "exit" if action == "part_exit" else "entry",
                     ).model_dump(mode="json")
-                return engine.square_off(req.portfolio_id, "Position SqOff").model_dump(
-                    mode="json"
-                )
-            if action in ("part_exit", "part_entry"):
-                return engine.part_entry_exit(
-                    req.portfolio_id,
-                    req.leg_id,
-                    req.value,
-                    "exit" if action == "part_exit" else "entry",
-                ).model_dump(mode="json")
+                raise HTTPException(400, "Roll is only supported in LIVE mode currently")
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(400, str(e))
+
+    # SIM broker positions (CHAIN quick-trades, orphaned legs, missing portfolio)
+    if not settings.is_live:
+        if action == "roll":
             raise HTTPException(400, "Roll is only supported in LIVE mode currently")
+        try:
+            return broker.adjust_position(
+                trading_symbol=req.trading_symbol,
+                action=action,
+                value=req.value or ("100%" if action == "squareoff" else "1"),
+                portfolio_id=req.portfolio_id,
+            )
         except Exception as e:
             raise HTTPException(400, str(e))
 

@@ -504,6 +504,13 @@ export default function App() {
     setBusy(true);
     try {
       const payload = structuredClone(config);
+      // Ensure expiry — required for a usable portfolio
+      if (!payload.expiry) {
+        const ex = await api.expiries(payload.symbol);
+        if (!ex?.length) throw new Error("No expiry available for " + payload.symbol);
+        payload.expiry = ex[0];
+        setConfig((c) => ({ ...c, expiry: ex[0] }));
+      }
       payload.legs = payload.legs.map((l, i) => ({
         ...l,
         id: i + 1,
@@ -513,18 +520,36 @@ export default function App() {
         target_value: l.target_value || null,
         sl_value: l.sl_value || null,
       }));
+      delete payload.id;
+
       let rt;
-      if (selectedId && selected?.status !== "Active" && selected?.status !== "Executing") {
-        rt = await api.updatePortfolio(selectedId, { ...payload, id: selectedId });
+      const canUpdate =
+        selectedId &&
+        selected &&
+        selected.status !== "Active" &&
+        selected.status !== "Executing";
+
+      if (canUpdate) {
+        try {
+          rt = await api.updatePortfolio(selectedId, { ...payload, id: selectedId });
+        } catch (e) {
+          // Stale selectedId after API restart — create fresh
+          const msg = String(e.message || e);
+          if (/not found|404/i.test(msg)) {
+            rt = await api.createPortfolio(payload);
+            setSelectedId(rt.config.id);
+          } else {
+            throw e;
+          }
+        }
       } else {
-        delete payload.id;
         rt = await api.createPortfolio(payload);
         setSelectedId(rt.config.id);
       }
       flash(`Saved ${rt.config.name}`);
       await refresh();
     } catch (e) {
-      flash(e.message, true);
+      flash(e.message || String(e), true);
     } finally {
       setBusy(false);
     }
@@ -758,7 +783,12 @@ export default function App() {
                 <button className="btn" disabled={busy} onClick={() => setConfig(defaultConfig())}>
                   New
                 </button>
-                <button className="btn btn-primary" disabled={busy} onClick={savePortfolio}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy}
+                  onClick={() => savePortfolio()}
+                >
                   Save Portfolio
                 </button>
               </div>

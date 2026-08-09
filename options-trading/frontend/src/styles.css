@@ -231,6 +231,12 @@ button {
   max-height: calc(100vh - 24px);
   overflow: auto;
   align-self: start;
+  z-index: 1;
+}
+
+.builder-editor {
+  position: relative;
+  z-index: 2;
 }
 
 .builder-preview-col .panel {
