@@ -19,13 +19,12 @@ class Settings(BaseSettings):
     # SIM | LIVE — LIVE places real orders with real money
     trading_mode: Literal["SIM", "LIVE"] = Field(default="SIM", alias="TRADING_MODE")
 
-    # Jainam Symphony XTS — verified SMPD root (see Broker API Reference)
+    # Jainam Symphony XTS — SMPA root (HostLookup + interactive + market)
     jainam_base_url: str = Field(
-        default="https://smpd.jainam.in:3643", alias="JAINAM_BASE_URL"
+        default="https://smpa.jainam.in:6543", alias="JAINAM_BASE_URL"
     )
-    # HostLookup is unused on SMPD (login is direct); kept optional for other gateways
     jainam_hostlookup_url: str = Field(
-        default="",
+        default="https://smpa.jainam.in:6543/hostlookup",
         alias="JAINAM_HOSTLOOKUP_URL",
     )
     jainam_market_prefix: str = Field(
@@ -37,8 +36,9 @@ class Settings(BaseSettings):
     jainam_hostlookup_version: str = Field(
         default="interactive_1.0.1", alias="JAINAM_HOSTLOOKUP_VERSION"
     )
+    # SMPA typically requires HostLookup; set true only if broker says direct login
     jainam_skip_hostlookup: bool = Field(
-        default=True, alias="JAINAM_SKIP_HOSTLOOKUP"
+        default=False, alias="JAINAM_SKIP_HOSTLOOKUP"
     )
 
     jainam_interactive_app_key: Optional[str] = Field(

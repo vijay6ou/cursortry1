@@ -62,6 +62,7 @@ class JainamXTSClient:
         self._lock = threading.RLock()
         self.unique_key: Optional[str] = None
         self.connection_string: Optional[str] = None
+        self._base_url_override: Optional[str] = None
         self.interactive_token: Optional[str] = None
         self.market_token: Optional[str] = None
         self.user_id: Optional[str] = None
@@ -75,7 +76,7 @@ class JainamXTSClient:
 
     @property
     def root(self) -> str:
-        return self.settings.jainam_base_url.rstrip("/")
+        return (self._base_url_override or self.settings.jainam_base_url).rstrip("/")
 
     @property
     def market_root_prefix(self) -> str:
@@ -114,7 +115,7 @@ class JainamXTSClient:
             payload = resp.json()
         except Exception:
             raise JainamAPIError(
-                f"Non-JSON response ({resp.status_code}): {resp.text[:300]}"
+                f"Non-JSON response {method} {url} ({resp.status_code}): {resp.text[:300]}"
             )
         # XTS uses type true/false or success/error
         typ = payload.get("type")
@@ -122,8 +123,12 @@ class JainamXTSClient:
             isinstance(typ, str) and typ.lower() == "error"
         ):
             desc = payload.get("description") or payload.get("message") or "API error"
+            code = payload.get("code") or ""
             self.last_error = str(desc)
-            raise JainamAPIError(str(desc), payload)
+            raise JainamAPIError(
+                f"{desc}" + (f" [{code}]" if code else "") + f" ({method} {url})",
+                payload,
+            )
         return payload
 
     # ------------------------------------------------------------------ auth
@@ -151,10 +156,25 @@ class JainamXTSClient:
         self.connection_string = result.get("connectionString") or result.get(
             "ConnectionString"
         )
+        # Apply connectionString as API root only when it is a clean host root.
+        # Some SMPA responses append "/11hostlookup" etc. — strip those paths.
+        if self.connection_string:
+            from urllib.parse import urlparse
+
+            cs = str(self.connection_string).strip().rstrip("/")
+            if not cs.startswith("http"):
+                cs = f"https://{cs}"
+            parsed = urlparse(cs)
+            path = (parsed.path or "").lower()
+            if "hostlookup" in path or path not in ("", "/"):
+                cs = f"{parsed.scheme}://{parsed.netloc}"
+            if parsed.netloc:
+                self._base_url_override = cs.rstrip("/")
         logger.info(
-            "Hostlookup OK uniqueKey=%s conn=%s",
+            "Hostlookup OK uniqueKey=%s conn=%s root=%s",
             (self.unique_key or "")[:8] + "...",
             self.connection_string,
+            self.root,
         )
         return result
 
@@ -163,7 +183,7 @@ class JainamXTSClient:
             raise JainamAPIError(
                 "Missing JAINAM_INTERACTIVE_APP_KEY / JAINAM_INTERACTIVE_SECRET_KEY"
             )
-        # SMPD does not require HostLookup; optional for other gateways
+        # SMPA / most XTS gateways: HostLookup first for uniqueKey (+ connectionString)
         if (
             not self.settings.jainam_skip_hostlookup
             and self.settings.jainam_hostlookup_url
@@ -264,6 +284,10 @@ class JainamXTSClient:
             self.market_token = None
             self.interactive_logged_in = False
             self.market_logged_in = False
+            self.unique_key = None
+            self.connection_string = None
+            self._base_url_override = None
+            self.last_error = None
 
     def _client_id_for_orders(self) -> Optional[str]:
         """Trading client code: env override → clientCodes[0] → dealerProId → userID."""

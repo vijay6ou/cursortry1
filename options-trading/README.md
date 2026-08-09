@@ -1,16 +1,18 @@
 # Apex FO — Advanced Options Strategy Execution (Jainam LIVE + Simulator)
 
 Multi-leg options trading for **NSE FO** and **BSE FO**.  
-Supports **Jainam Symphony XTS (SMPC)** live trading and a local **Simulator**.
+Supports **Jainam Symphony XTS (SMPA)** live trading and a local **Simulator**.
 
 ## Broker endpoints (Jainam)
 
 | Purpose | URL |
 |--------|-----|
-| Interactive | `https://smpd.jainam.in:3643/interactive` |
-| Market Data | `https://smpd.jainam.in:3643/apibinarymarketdata` |
+| Base | `https://smpa.jainam.in:6543` |
+| HostLookup | `https://smpa.jainam.in:6543/hostlookup` |
+| Interactive | `https://smpa.jainam.in:6543/interactive` |
+| Market Data | `https://smpa.jainam.in:6543/apibinarymarketdata` |
 
-(Verified Jainam XTS Broker API Reference — SMPD, not SMPC.)
+(Jainam XTS SMPA gateway — HostLookup enabled before interactive login.)
 
 ## Configure LIVE keys
 
@@ -47,10 +49,12 @@ Without Jainam keys (or when login fails with “Data Not found”), keep `TRADI
 
 ### LIVE flow in UI
 
-1. Put **SMPC-activated** Interactive + Market keys in `.env`, set `TRADING_MODE=LIVE`, restart backend
+1. Put **SMPA-activated** Interactive + Market keys in `.env`, set `TRADING_MODE=LIVE`, restart backend
 2. Click **Go LIVE + Login** (requires confirm phrase)
 3. Build/save portfolio → **Execute LIVE**
 4. Monitor Order Book / Positions from Jainam
+
+HostLookup returns a quirky `connectionString` (e.g. `.../Nhostlookup`); the client uses only the host root and keeps `uniqueKey` for interactive login. Market login does not send `uniqueKey`.
 
 If Jainam rejects keys, the app stays usable with a simulator market feed and blocks live orders until login succeeds.
 
