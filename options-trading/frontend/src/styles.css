@@ -499,6 +499,23 @@ tr:hover td {
   color: var(--danger);
 }
 
+.banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+  border: 1px solid var(--line);
+}
+.banner.ok {
+  background: rgba(6, 118, 71, 0.1);
+  color: var(--ok);
+  border-color: rgba(6, 118, 71, 0.25);
+}
+.banner.err {
+  background: rgba(180, 35, 24, 0.1);
+  color: var(--danger);
+  border-color: rgba(180, 35, 24, 0.25);
+}
+
 .stack {
   display: grid;
   gap: 12px;
