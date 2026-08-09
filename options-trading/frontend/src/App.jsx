@@ -1458,8 +1458,19 @@ export default function App() {
                       </div>
                     </div>
                     {selected.messages?.length > 0 && (
-                      <div className="banner err" style={{ marginTop: 4 }}>
-                        {selected.messages.slice(-3).join(" · ")}
+                      <div
+                        className={`banner ${
+                          selected.status === "SquaredOff" || selected.status === "Failed"
+                            ? "err"
+                            : selected.status === "Active"
+                              ? "ok"
+                              : ""
+                        }`}
+                        style={{ marginTop: 4 }}
+                      >
+                        <strong>{selected.status}</strong>
+                        {" — "}
+                        {selected.messages.slice(-5).join(" · ")}
                       </div>
                     )}
                     <div className="actions-row">

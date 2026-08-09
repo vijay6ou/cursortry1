@@ -474,7 +474,9 @@ def create_portfolio(config: PortfolioConfig):
     meta = UNDERLYINGS.get(config.symbol)
     if meta:
         config.exchange = meta["exchange"]
-    rt = engine.create_portfolio(config)
+    # Builder always sends explicit legs + On Target / On SL — preserve them.
+    # Tag defaults only fill empty predefined templates (no legs yet).
+    rt = engine.create_portfolio(config, apply_defaults=not bool(config.legs))
     return rt.model_dump(mode="json")
 
 

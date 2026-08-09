@@ -49,7 +49,9 @@ export default function LegsDenseGrid({
         </button>
         <span className="muted mono">{legs.length} legs</span>
         <span className="hint-inline">
-          Strike Relative · Tgt/SL as points or % (e.g. 65%) · On Target / On SL wired to engine
+          Premium Tgt/SL % = profit/loss vs entry (SELL Tgt 65% exits at 35% of premium; SL 125% at
+          225%). On Target / On SL run after the leg exits — use SqOff_Current_Portfolio only when
+          the whole book should close.
         </span>
       </div>
       <div className="table-wrap dense-scroll">

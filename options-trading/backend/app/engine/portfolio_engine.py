@@ -28,6 +28,7 @@ from app.core.enums import (
     TransactionType,
     UnderlyingType,
 )
+from app.engine.market_clock import now_ist
 from app.engine.strategies import build_strategy_legs
 from app.engine.utils import (
     adjust_price,
@@ -165,9 +166,10 @@ class PortfolioEngine:
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
+        """Wall clock in IST (naive). Session times are always India market hours."""
         if self._use_sim_clock and self._sim_clock:
             return self._sim_clock
-        return datetime.now()
+        return now_ist()
 
     def set_sim_time(self, dt: datetime | None) -> None:
         self._sim_clock = dt
@@ -202,13 +204,20 @@ class PortfolioEngine:
     # ------------------------------------------------------------------ CRUD
     def create_portfolio(self, config: PortfolioConfig, *, apply_defaults: bool = True) -> PortfolioRuntime:
         with self._lock:
+            # Builder/API payloads already carry explicit leg On Target / On SL —
+            # only fill tag defaults when legs are empty (predefined template).
+            has_legs = bool(config.legs)
             if apply_defaults:
-                config = self.apply_group_defaults_to_config(config)
+                config = self.apply_group_defaults_to_config(
+                    config, overwrite_legs=not has_legs
+                )
             if not config.legs and config.predefined_strategy:
                 config.legs = build_strategy_legs(config.predefined_strategy, config.default_lots)
                 # re-apply leg-level defaults after strategy legs built
                 if apply_defaults:
-                    config = self.apply_group_defaults_to_config(config)
+                    config = self.apply_group_defaults_to_config(
+                        config, overwrite_legs=True
+                    )
             if not config.expiry:
                 exps = instrument_master.expiries(config.symbol)
                 config.expiry = exps[0] if exps else date.today()
@@ -267,8 +276,15 @@ class PortfolioEngine:
                 self._refresh_values(rt)
             return rt
 
-    def apply_group_defaults_to_config(self, config: PortfolioConfig) -> PortfolioConfig:
-        """Cascade strategy-tag group defaults onto a portfolio config (in place)."""
+    def apply_group_defaults_to_config(
+        self, config: PortfolioConfig, *, overwrite_legs: bool = True
+    ) -> PortfolioConfig:
+        """Cascade strategy-tag group defaults onto a portfolio config (in place).
+
+        When overwrite_legs is False (builder save with explicit legs), portfolio-level
+        tag fields still apply only for unset/empty combined settings — leg On Target /
+        On SL / Tgt / SL from the client are preserved.
+        """
         from datetime import time as time_cls
 
         from app.core.enums import (
@@ -418,26 +434,27 @@ class PortfolioEngine:
         if "combined_monitoring" in data:
             config.other.combined_monitoring = _enum(MonitoringType, data["combined_monitoring"])
 
-        for leg in config.legs:
-            if "target_type" in data:
-                leg.target_type = _enum(TargetSLType, data["target_type"])
-            if "target_value" in data:
-                leg.target_value = data["target_value"]
-            if "sl_type" in data:
-                leg.sl_type = _enum(TargetSLType, data["sl_type"])
-            if "sl_value" in data:
-                leg.sl_value = data["sl_value"]
-            if "on_target" in data:
-                leg.on_target = _enum(OnAction, data["on_target"])
-            if "on_sl" in data:
-                leg.on_sl = _enum(OnAction, data["on_sl"])
-            if "default_lots" in data:
-                leg.lots = int(data["default_lots"])
-            if "leg_wait_and_trade" in data and not leg.hedge_required:
-                leg.wait_and_trade = data["leg_wait_and_trade"] or None
-            if data.get("dynamic_hedge_enabled"):
-                # mark far OTM buys as needing hedge resolution when tag enables hedge
-                pass
+        if overwrite_legs:
+            for leg in config.legs:
+                if "target_type" in data:
+                    leg.target_type = _enum(TargetSLType, data["target_type"])
+                if "target_value" in data:
+                    leg.target_value = data["target_value"]
+                if "sl_type" in data:
+                    leg.sl_type = _enum(TargetSLType, data["sl_type"])
+                if "sl_value" in data:
+                    leg.sl_value = data["sl_value"]
+                if "on_target" in data:
+                    leg.on_target = _enum(OnAction, data["on_target"])
+                if "on_sl" in data:
+                    leg.on_sl = _enum(OnAction, data["on_sl"])
+                if "default_lots" in data:
+                    leg.lots = int(data["default_lots"])
+                if "leg_wait_and_trade" in data and not leg.hedge_required:
+                    leg.wait_and_trade = data["leg_wait_and_trade"] or None
+                if data.get("dynamic_hedge_enabled"):
+                    # mark far OTM buys as needing hedge resolution when tag enables hedge
+                    pass
         return config
 
     def apply_tag_defaults_to_group(self, tag_name: str) -> list[str]:
@@ -457,7 +474,7 @@ class PortfolioEngine:
                 ):
                     continue
                 cfg = rt.config.model_copy(deep=True)
-                cfg = self.apply_group_defaults_to_config(cfg)
+                cfg = self.apply_group_defaults_to_config(cfg, overwrite_legs=True)
                 self.portfolios[cfg.id] = PortfolioRuntime(
                     config=cfg,
                     status=rt.status,
@@ -692,14 +709,24 @@ class PortfolioEngine:
         cfg = rt.config
         self._refresh_values(rt)
 
-        # SqOff time
+        # SqOff time (IST via self.now()). Do not instant-kill portfolios that were
+        # manually fired at/after sqoff today — needed for SIM / after-hours testing.
         if cfg.sqoff_time and cfg.sqoff_time not in (dtime(0, 0), dtime(23, 59, 59)):
             if now.time() >= cfg.sqoff_time and rt.status in (
                 PortfolioStatus.ACTIVE,
                 PortfolioStatus.EXECUTING,
                 PortfolioStatus.MONITORING,
             ):
-                if not cfg.positional or (cfg.positional and cfg.expiry and now.date() >= cfg.expiry):
+                positional_hold = cfg.positional and not (
+                    cfg.expiry and now.date() >= cfg.expiry
+                )
+                started = rt.started_at
+                after_hours_entry = bool(
+                    started
+                    and started.date() == now.date()
+                    and started.time() >= cfg.sqoff_time
+                )
+                if not positional_hold and not after_hours_entry:
                     self._square_off_portfolio(rt, "SqOff Time")
                     return
 
@@ -1322,6 +1349,15 @@ class PortfolioEngine:
 
     # ------------------------------------------------------------------ tgt/sl
     def _set_leg_tgt_sl(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        """Arm per-leg target / SL prices from entry fill.
+
+        Premium % semantics (Stoxxo-style):
+          SELL Tgt 65% → exit when premium falls 65% → price = entry * 0.35
+          SELL SL 125% → exit when premium rises 125% → price = entry * 2.25
+          BUY  Tgt 65% → exit when premium rises 65% → price = entry * 1.65
+          BUY  SL 125% → exit when premium falls 125% → price = entry * -0.25 (clamped logic via hit check)
+        Points (non-%): absolute premium offset from entry in the profit/loss direction.
+        """
         if leg.avg_entry_price is None:
             return
         cfg = leg.config
@@ -1330,11 +1366,13 @@ class PortfolioEngine:
 
         if cfg.target_type == TargetSLType.PREMIUM and cfg.target_value:
             offset = apply_offset(entry, cfg.target_value)
-            # sell profit when premium drops
+            # sell profit when premium drops; buy profit when premium rises
             leg.target_price = round(entry - offset if is_sell else entry + offset, 2)
             if str(cfg.target_value).endswith("%"):
                 pct = parse_value(cfg.target_value)[0] or 0
-                leg.target_price = round(entry * (1 - pct / 100) if is_sell else entry * (1 + pct / 100), 2)
+                leg.target_price = round(
+                    entry * (1 - pct / 100) if is_sell else entry * (1 + pct / 100), 2
+                )
 
         elif cfg.target_type == TargetSLType.ABSOLUTE_PREMIUM and cfg.target_value:
             val, _ = parse_value(cfg.target_value)
@@ -1362,7 +1400,10 @@ class PortfolioEngine:
             offset = apply_offset(entry, cfg.sl_value)
             if str(cfg.sl_value).endswith("%"):
                 pct = parse_value(cfg.sl_value)[0] or 0
-                leg.sl_price = round(entry * (1 + pct / 100) if is_sell else entry * (1 - pct / 100), 2)
+                # SELL: adverse = premium up; BUY: adverse = premium down
+                leg.sl_price = round(
+                    entry * (1 + pct / 100) if is_sell else entry * (1 - pct / 100), 2
+                )
             else:
                 leg.sl_price = round(entry + offset if is_sell else entry - offset, 2)
 
@@ -1739,10 +1780,15 @@ class PortfolioEngine:
             if rt.locked_profit is None:
                 rt.locked_profit = pp.lock_minimum_profit_at
                 rt.messages.append(f"Portfolio profit locked at {rt.locked_profit}")
-        if rt.locked_profit is not None and pnl <= rt.locked_profit:
-            self._square_off_portfolio(rt, "Profit Lock")
-            self._portfolio_on_action(rt, cfg.combined_target.on_target, True)
-            return
+        # Only exit on lock once profit has been above the lock floor (avoid arm+fire same tick)
+        if rt.locked_profit is not None and pnl < rt.locked_profit:
+            peak = getattr(rt, "_profit_lock_peak", None)
+            if peak is not None and peak > rt.locked_profit:
+                self._square_off_portfolio(rt, "Profit Lock")
+                self._portfolio_on_action(rt, cfg.combined_target.on_target, True)
+                return
+        if rt.locked_profit is not None:
+            rt._profit_lock_peak = max(getattr(rt, "_profit_lock_peak", pnl) or pnl, pnl)  # type: ignore
 
         if pp.for_every_increase and pp.trail_by and pnl > 0:
             steps = int(pnl // pp.for_every_increase)
@@ -1849,7 +1895,7 @@ class PortfolioEngine:
                         return True
             return False
         if ttype in (TargetSLType.COMBINED_PREMIUM, TargetSLType.ABSOLUTE_COMBINED_PREMIUM):
-            return self._combined_target_hit(rt, ttype, cs.sl_value, pnl, cp)  # inverted logic roughly
+            return self._combined_premium_sl_hit(rt, ttype, cs.sl_value, cp)
         if ttype == TargetSLType.UNDERLYING_MOVEMENT:
             return self._combined_target_hit(rt, ttype, cs.sl_value, pnl, cp)
         if ttype == TargetSLType.DELTA:
@@ -1867,6 +1913,29 @@ class PortfolioEngine:
             if cs.theta_above is not None and rt.theta >= cs.theta_above:
                 return True
         return False
+
+    def _combined_premium_sl_hit(self, rt, ttype, value, cp) -> bool:
+        """Adverse combined-premium move (opposite of target improvement)."""
+        val, kind = parse_value(value)
+        if val is None or cp is None or rt.entry_combined_premium is None:
+            return False
+        entry = rt.entry_combined_premium
+        if ttype == TargetSLType.ABSOLUTE_COMBINED_PREMIUM:
+            # Absolute adverse level: credit worsens below -val, debit worsens above +val
+            if entry < 0:
+                return cp <= -abs(val)
+            return cp >= abs(val)
+        # CombinedPremium % or points — adverse from entry
+        if kind == "percent":
+            if entry < 0:
+                # credit -200, SL 50% → -300
+                sl_cp = entry * (1 + val / 100.0)
+                return cp <= sl_cp
+            sl_cp = entry * (1 + val / 100.0)
+            return cp >= sl_cp
+        if entry < 0:
+            return cp <= entry - abs(val)
+        return cp >= entry + abs(val)
 
     def _monitor_ce_pe_pnl(self, rt: PortfolioRuntime) -> None:
         extra = rt.config.extra
