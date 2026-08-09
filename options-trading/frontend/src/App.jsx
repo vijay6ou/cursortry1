@@ -697,7 +697,7 @@ export default function App() {
             </div>
             <div className="px">{fmt(u.spot)}</div>
             <div className="chg">
-              Fut {fmt(u.future)} · Lot {u.lot_size}
+              Fut {fmt(u.future)} · Lot {u.lot_size} · Qty/lot {u.lot_size}
               {!broker?.is_live && (
                 <div className="actions-row" style={{ marginTop: 6 }}>
                   <button
@@ -750,8 +750,8 @@ export default function App() {
       </nav>
 
       {tab === "builder" && (
-        <div className="grid-2">
-          <div className="panel">
+        <div className="grid-2 builder-layout">
+          <div className="panel builder-editor">
             <div className="panel-head">
               <h2>Options Portfolio Execution</h2>
               <div className="actions-row">
@@ -773,6 +773,14 @@ export default function App() {
               <div className="metric">
                 <span className="metric-lbl">Lot Size</span>
                 <span className="metric-val mono">{spotU?.lot_size ?? "—"}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-lbl">Default Qty</span>
+                <span className="metric-val mono">
+                  {spotU?.lot_size
+                    ? (spotU.lot_size * (config.default_lots || 1)).toLocaleString("en-IN")
+                    : "—"}
+                </span>
               </div>
               <div className="metric">
                 <span className="metric-lbl">Receive Premium</span>
@@ -810,7 +818,19 @@ export default function App() {
                     ))}
                   </select>
                 </Field>
-                <Field label="Lots">
+                <Field
+                  label={
+                    <>
+                      Lots{" "}
+                      <span className="qty-hint">
+                        (qty{" "}
+                        {spotU?.lot_size
+                          ? (spotU.lot_size * (config.default_lots || 1)).toLocaleString("en-IN")
+                          : "—"})
+                      </span>
+                    </>
+                  }
+                >
                   <input
                     type="number"
                     min={1}
@@ -850,6 +870,7 @@ export default function App() {
               <LegsDenseGrid
                 legs={config.legs}
                 enums={enums}
+                lotSize={spotU?.lot_size || 1}
                 updateLeg={updateLeg}
                 removeLeg={removeLeg}
                 addLeg={addLeg}
@@ -972,7 +993,7 @@ export default function App() {
                       }
                     />
                   </Field>
-                  <Field label="Max Lots">
+                  <Field label="Max Lots" hint="Caps exposure sizing">
                     <input
                       type="number"
                       value={config.max_lots ?? ""}
@@ -1266,7 +1287,7 @@ export default function App() {
                       <option>ExecutionMode</option>
                     </select>
                   </Field>
-                  <Field label="Lots Per Order">
+                  <Field label="Lots Per Order" hint="Slicing size in lots (qty = lots × lot size)">
                     <input
                       type="number"
                       value={config.other.lots_per_order}
@@ -1357,7 +1378,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="stack">
+          <div className="stack builder-preview-col">
             <div className="panel">
               <div className="panel-head">
                 <h2>Live Preview</h2>
@@ -1406,6 +1427,11 @@ export default function App() {
                         <div className="mono">{fmt(selected.underlying_price)}</div>
                       </div>
                     </div>
+                    {selected.messages?.length > 0 && (
+                      <div className="banner err" style={{ marginTop: 4 }}>
+                        {selected.messages.slice(-3).join(" · ")}
+                      </div>
+                    )}
                     <div className="actions-row">
                       <button
                         className="btn btn-primary"

@@ -39,7 +39,7 @@ function cellVal(side, key) {
 }
 
 function legKey(leg) {
-  return `${leg.trading_symbol}|${leg.transaction}`;
+  return `${leg.option_type}|${leg.strike}|${leg.transaction}|${leg.trading_symbol}`;
 }
 
 export default function OptionChainPanel({ underlyings, isLive = false, onNotify }) {
@@ -49,10 +49,11 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
   const [chain, setChain] = useState(null);
   const [lots, setLots] = useState(1);
   const [product, setProduct] = useState("NRML");
+  const [strategyMode, setStrategyMode] = useState(false);
   const [cols, setCols] = useState(() =>
     Object.fromEntries(COL_DEFS.map((c) => [c.key, c.defaultOn]))
   );
-  const [basket, setBasket] = useState([]); // {trading_symbol, transaction, option_type, strike, exchange_instrument_id, ltp}
+  const [basket, setBasket] = useState([]);
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
 
@@ -65,6 +66,10 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     });
     setBasket([]);
   }, [symbol]);
+
+  useEffect(() => {
+    if (!strategyMode) setBasket([]);
+  }, [strategyMode]);
 
   useEffect(() => {
     if (!expiry) return;
@@ -94,43 +99,22 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     return [...map.values()].sort((a, b) => a.strike - b.strike);
   }, [chain]);
 
+  const strikeList = useMemo(() => strikes.map((s) => s.strike), [strikes]);
+
   const atm = chain?.atm;
   const spot = chain?.spot;
   const lotSize = chain?.lot_size || 1;
+  const qtyPerLotMult = Math.max(1, Number(lots) || 1);
+  const defaultQty = lotSize * qtyPerLotMult;
 
   const toggleCol = (key) => setCols((c) => ({ ...c, [key]: !c[key] }));
 
-  const upsertBasket = (sideObj, optionType, transaction) => {
-    if (!sideObj?.trading_symbol) return;
-    const entry = {
-      trading_symbol: sideObj.trading_symbol,
-      transaction,
-      option_type: optionType,
-      strike: sideObj.strike,
-      exchange_instrument_id: sideObj.exchange_instrument_id || null,
-      ltp: sideObj.ltp,
-      lots: 1,
-    };
-    setBasket((prev) => {
-      const sameSym = prev.filter((p) => p.trading_symbol !== entry.trading_symbol);
-      const existing = prev.find(
-        (p) => p.trading_symbol === entry.trading_symbol && p.transaction === transaction
-      );
-      // toggle off if same side already selected
-      if (existing) return sameSym;
-      // replace opposite side on same symbol
-      return [...sameSym, entry];
-    });
+  const findContract = (optionType, strike) => {
+    const row = strikes.find((s) => Number(s.strike) === Number(strike));
+    return row?.[optionType] || null;
   };
 
-  const removeBasket = (trading_symbol) => {
-    setBasket((prev) => prev.filter((p) => p.trading_symbol !== trading_symbol));
-  };
-
-  const isSelected = (tsym, txn) =>
-    basket.some((b) => b.trading_symbol === tsym && b.transaction === txn);
-
-  const placeLegs = async (legs, { instant = false } = {}) => {
+  const placeLegs = async (legs) => {
     if (!legs.length || !expiry) return;
     setBusy(true);
     setFlash(null);
@@ -138,25 +122,23 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
       const body = {
         symbol,
         expiry,
-        lot_multiplier: Math.max(1, Number(lots) || 1),
+        lot_multiplier: 1, // qty already baked into each leg.lots
         product,
         legs: legs.map((l) => ({
           trading_symbol: l.trading_symbol,
           transaction: l.transaction,
           option_type: l.option_type,
           strike: l.strike,
-          lots: l.lots || 1,
+          lots: Math.max(1, Number(l.lots) || 1),
           exchange_instrument_id: l.exchange_instrument_id || undefined,
         })),
         confirm: isLive ? LIVE_PHRASE : undefined,
       };
       const res = await api.quickTrade(body);
-      const msg = `Placed ${res.count} leg(s) · lot×${res.lot_multiplier} · qty/leg ${
-        (res.lot_size || lotSize) * Math.max(1, Number(lots) || 1)
-      }`;
+      const msg = `Placed ${res.count} leg(s) · ${product}`;
       setFlash({ ok: res.ok, text: msg });
       onNotify?.({ ok: res.ok, text: msg });
-      if (!instant) setBasket([]);
+      setBasket([]);
     } catch (e) {
       const text = e.message || String(e);
       setFlash({ ok: false, text });
@@ -166,24 +148,81 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     }
   };
 
-  const placeBasket = () => placeLegs(basket);
-  const placeOne = (sideObj, optionType, transaction) => {
+  const onBsClick = (sideObj, optionType, transaction) => {
     if (!sideObj) return;
-    placeLegs(
-      [
+    if (!strategyMode) {
+      placeLegs([
         {
           trading_symbol: sideObj.trading_symbol,
           transaction,
           option_type: optionType,
           strike: sideObj.strike,
           exchange_instrument_id: sideObj.exchange_instrument_id,
-          lots: 1,
+          lots: qtyPerLotMult,
           ltp: sideObj.ltp,
         },
-      ],
-      { instant: true }
-    );
+      ]);
+      return;
+    }
+    // Strategy builder: add/replace in basket
+    const entry = {
+      trading_symbol: sideObj.trading_symbol,
+      transaction,
+      option_type: optionType,
+      strike: sideObj.strike,
+      exchange_instrument_id: sideObj.exchange_instrument_id || null,
+      ltp: sideObj.ltp,
+      lots: qtyPerLotMult,
+    };
+    setBasket((prev) => {
+      const without = prev.filter(
+        (p) =>
+          !(
+            p.option_type === entry.option_type &&
+            Number(p.strike) === Number(entry.strike)
+          )
+      );
+      const same = prev.find(
+        (p) =>
+          p.option_type === entry.option_type &&
+          Number(p.strike) === Number(entry.strike) &&
+          p.transaction === entry.transaction
+      );
+      if (same) return without; // toggle off
+      return [...without, entry];
+    });
   };
+
+  const updateBasketLeg = (idx, patch) => {
+    setBasket((prev) => {
+      const next = [...prev];
+      const cur = { ...next[idx], ...patch };
+      // if strike/type changed, re-resolve trading symbol from chain
+      if (patch.strike != null || patch.option_type != null) {
+        const opt = cur.option_type;
+        const st = cur.strike;
+        const found = findContract(opt, st);
+        if (found) {
+          cur.trading_symbol = found.trading_symbol;
+          cur.exchange_instrument_id = found.exchange_instrument_id || null;
+          cur.ltp = found.ltp;
+          cur.strike = found.strike;
+        }
+      }
+      next[idx] = cur;
+      return next;
+    });
+  };
+
+  const removeBasket = (idx) => setBasket((prev) => prev.filter((_, i) => i !== idx));
+
+  const isSelected = (sideObj, txn) =>
+    strategyMode &&
+    sideObj &&
+    basket.some(
+      (b) =>
+        b.trading_symbol === sideObj.trading_symbol && b.transaction === txn
+    );
 
   return (
     <div className="panel chain-panel">
@@ -213,16 +252,26 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
               value={lots}
               onChange={(e) => setLots(Math.max(1, Number(e.target.value) || 1))}
             />
+            <span className="muted mono">
+              (qty {fmtInt(defaultQty)} · lot {lotSize})
+            </span>
           </label>
           <select value={product} onChange={(e) => setProduct(e.target.value)}>
             <option value="NRML">NRML</option>
             <option value="MIS">MIS</option>
           </select>
+          <label className="chain-strategy-toggle">
+            <input
+              type="checkbox"
+              checked={strategyMode}
+              onChange={(e) => setStrategyMode(e.target.checked)}
+            />
+            Strategy builder
+          </label>
           {chain && (
             <span className="pill chain-spot-pill">
               Spot <strong>{fmt(spot)}</strong>
               <span className="muted"> · ATM {fmt(atm, 0)}</span>
-              <span className="muted"> · lot {lotSize}</span>
             </span>
           )}
         </div>
@@ -241,6 +290,11 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
               {c.label}
             </button>
           ))}
+          <span className="hint-inline">
+            {strategyMode
+              ? "B/S adds to strategy basket — review & edit before Place"
+              : "B/S places that leg immediately"}
+          </span>
         </div>
 
         {flash && (
@@ -278,31 +332,17 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                       <div className="chain-bs">
                         <button
                           type="button"
-                          className={`bs buy ${
-                            isSelected(r.CE?.trading_symbol, "BUY") ? "sel" : ""
-                          }`}
+                          className={`bs buy ${isSelected(r.CE, "BUY") ? "sel" : ""}`}
                           disabled={busy || !r.CE}
-                          title="Add CE BUY to basket (Alt+click = place now)"
-                          onClick={(e) =>
-                            e.altKey
-                              ? placeOne(r.CE, "CE", "BUY")
-                              : upsertBasket(r.CE, "CE", "BUY")
-                          }
+                          onClick={() => onBsClick(r.CE, "CE", "BUY")}
                         >
                           B
                         </button>
                         <button
                           type="button"
-                          className={`bs sell ${
-                            isSelected(r.CE?.trading_symbol, "SELL") ? "sel" : ""
-                          }`}
+                          className={`bs sell ${isSelected(r.CE, "SELL") ? "sel" : ""}`}
                           disabled={busy || !r.CE}
-                          title="Add CE SELL to basket (Alt+click = place now)"
-                          onClick={(e) =>
-                            e.altKey
-                              ? placeOne(r.CE, "CE", "SELL")
-                              : upsertBasket(r.CE, "CE", "SELL")
-                          }
+                          onClick={() => onBsClick(r.CE, "CE", "SELL")}
                         >
                           S
                         </button>
@@ -332,31 +372,17 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                       <div className="chain-bs">
                         <button
                           type="button"
-                          className={`bs buy ${
-                            isSelected(r.PE?.trading_symbol, "BUY") ? "sel" : ""
-                          }`}
+                          className={`bs buy ${isSelected(r.PE, "BUY") ? "sel" : ""}`}
                           disabled={busy || !r.PE}
-                          title="Add PE BUY to basket (Alt+click = place now)"
-                          onClick={(e) =>
-                            e.altKey
-                              ? placeOne(r.PE, "PE", "BUY")
-                              : upsertBasket(r.PE, "PE", "BUY")
-                          }
+                          onClick={() => onBsClick(r.PE, "PE", "BUY")}
                         >
                           B
                         </button>
                         <button
                           type="button"
-                          className={`bs sell ${
-                            isSelected(r.PE?.trading_symbol, "SELL") ? "sel" : ""
-                          }`}
+                          className={`bs sell ${isSelected(r.PE, "SELL") ? "sel" : ""}`}
                           disabled={busy || !r.PE}
-                          title="Add PE SELL to basket (Alt+click = place now)"
-                          onClick={(e) =>
-                            e.altKey
-                              ? placeOne(r.PE, "PE", "SELL")
-                              : upsertBasket(r.PE, "PE", "SELL")
-                          }
+                          onClick={() => onBsClick(r.PE, "PE", "SELL")}
                         >
                           S
                         </button>
@@ -369,49 +395,131 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
           </table>
         </div>
 
-        <div className="chain-basket">
-          <div className="chain-basket-head">
-            <strong>Basket</strong>
-            <span className="muted">
-              {basket.length
-                ? `${basket.length} leg(s) · lots ×${lots} · qty/leg ${
-                    lotSize * Math.max(1, Number(lots) || 1)
-                  }`
-                : "Click B/S to add · Alt+click to place instantly"}
-            </span>
-            <div className="actions-row">
-              <button type="button" className="ghost" disabled={!basket.length} onClick={() => setBasket([])}>
-                Clear
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || !basket.length}
-                onClick={placeBasket}
-              >
-                {busy ? "Placing…" : `Place ${basket.length || ""} leg${basket.length === 1 ? "" : "s"}`}
-              </button>
+        {strategyMode && (
+          <div className="chain-basket strategy-review">
+            <div className="chain-basket-head">
+              <div>
+                <strong>Strategy order ticket</strong>
+                <div className="muted" style={{ fontSize: "0.8rem", marginTop: 2 }}>
+                  {basket.length
+                    ? `${basket.length} leg(s) ready — edit lots / strike / side before placing`
+                    : "Select B/S on the chain to build a multi-leg strategy"}
+                </div>
+              </div>
+              <div className="actions-row">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!basket.length}
+                  onClick={() => setBasket([])}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy || !basket.length}
+                  onClick={() => placeLegs(basket)}
+                >
+                  {busy ? "Placing…" : `Place ${basket.length || ""} leg${basket.length === 1 ? "" : "s"}`}
+                </button>
+              </div>
             </div>
+
+            {basket.length > 0 && (
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table className="dense-table strategy-ticket-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Side</th>
+                      <th>Type</th>
+                      <th>Strike</th>
+                      <th>Lots</th>
+                      <th>Qty</th>
+                      <th>LTP</th>
+                      <th>Symbol</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {basket.map((b, idx) => (
+                      <tr key={legKey(b) + idx}>
+                        <td className="mono">{idx + 1}</td>
+                        <td>
+                          <select
+                            className={`side-select ${b.transaction}`}
+                            value={b.transaction}
+                            onChange={(e) =>
+                              updateBasketLeg(idx, { transaction: e.target.value })
+                            }
+                          >
+                            <option>BUY</option>
+                            <option>SELL</option>
+                          </select>
+                        </td>
+                        <td>
+                          <select
+                            value={b.option_type}
+                            onChange={(e) =>
+                              updateBasketLeg(idx, { option_type: e.target.value })
+                            }
+                          >
+                            <option>CE</option>
+                            <option>PE</option>
+                          </select>
+                        </td>
+                        <td>
+                          <select
+                            value={b.strike}
+                            onChange={(e) =>
+                              updateBasketLeg(idx, { strike: Number(e.target.value) })
+                            }
+                          >
+                            {strikeList.map((s) => (
+                              <option key={s} value={s}>
+                                {fmt(s, 0)}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <input
+                            className="num-sm"
+                            type="number"
+                            min={1}
+                            value={b.lots}
+                            onChange={(e) =>
+                              updateBasketLeg(idx, {
+                                lots: Math.max(1, Number(e.target.value) || 1),
+                              })
+                            }
+                          />
+                        </td>
+                        <td className="mono">
+                          {fmtInt(lotSize * Math.max(1, Number(b.lots) || 1))}
+                        </td>
+                        <td className="mono">{fmt(b.ltp)}</td>
+                        <td className="mono muted" style={{ fontSize: "0.75rem" }}>
+                          {b.trading_symbol}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="linkish"
+                            onClick={() => removeBasket(idx)}
+                          >
+                            remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-          {basket.length > 0 && (
-            <ul className="chain-basket-list">
-              {basket.map((b) => (
-                <li key={legKey(b)}>
-                  <span className={b.transaction === "BUY" ? "pnl-pos" : "pnl-neg"}>
-                    {b.transaction}
-                  </span>{" "}
-                  <strong>
-                    {b.option_type} {fmt(b.strike, 0)}
-                  </strong>{" "}
-                  <span className="muted mono">@{fmt(b.ltp)}</span>
-                  <button type="button" className="linkish" onClick={() => removeBasket(b.trading_symbol)}>
-                    remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );

@@ -7,6 +7,7 @@ import React from "react";
 export default function LegsDenseGrid({
   legs,
   enums,
+  lotSize = 1,
   updateLeg,
   removeLeg,
   addLeg,
@@ -60,6 +61,7 @@ export default function LegsDenseGrid({
               <th>B/S</th>
               <th>CE/PE</th>
               <th>Lots</th>
+              <th>Qty</th>
               <th>Strike</th>
               <th>W&amp;T</th>
               <th>Hedge</th>
@@ -117,7 +119,11 @@ export default function LegsDenseGrid({
                     min={1}
                     value={leg.lots}
                     onChange={(e) => updateLeg(idx, "lots", Number(e.target.value))}
+                    title={`Lots (qty = lots × ${lotSize})`}
                   />
+                </td>
+                <td className="mono muted" title={`lot size ${lotSize}`}>
+                  {(Number(leg.lots) || 1) * (Number(lotSize) || 1)}
                 </td>
                 <td>
                   <select

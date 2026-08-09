@@ -218,6 +218,36 @@ button {
   display: grid;
   grid-template-columns: 1.15fr 0.85fr;
   gap: 16px;
+  align-items: start;
+}
+
+.builder-layout {
+  align-items: start;
+}
+
+.builder-preview-col {
+  position: sticky;
+  top: 12px;
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  align-self: start;
+}
+
+.builder-preview-col .panel {
+  max-height: calc(100vh - 24px);
+  display: flex;
+  flex-direction: column;
+}
+
+.builder-preview-col .panel-body {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.builder-editor .panel-body {
+  /* keep editor scrollable independently on tall forms */
+  max-height: none;
 }
 
 .grid-3 {
@@ -610,9 +640,14 @@ th.sorted {
 .dense-table .row-idle {
   opacity: 0.65;
 }
-.dense-scroll {
-  max-height: 420px;
-  overflow: auto;
+.legs-table {
+  /* denser with qty column */
+}
+.dense-table.legs-table th:nth-child(5),
+.dense-table.legs-table td:nth-child(5),
+.dense-table.legs-table th:nth-child(6),
+.dense-table.legs-table td:nth-child(6) {
+  text-align: right;
 }
 
 .legs-dense-bar {
@@ -1061,7 +1096,34 @@ th.sorted {
   padding: 0;
   font-size: 0.75rem;
 }
-.muted {
+.chain-strategy-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-solid);
+  cursor: pointer;
+  user-select: none;
+}
+.chain-strategy-toggle input {
+  accent-color: var(--accent);
+}
+.strategy-review {
+  border-color: rgba(15, 107, 76, 0.35);
+  background: linear-gradient(180deg, rgba(15, 107, 76, 0.06), rgba(255, 252, 245, 0.85));
+}
+.strategy-ticket-table select,
+.strategy-ticket-table input {
+  max-width: 110px;
+}
+.qty-hint {
+  font-size: 0.72rem;
   color: var(--muted);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
 }
 

@@ -219,7 +219,7 @@ export default function StrategyTagEditor({ draft, setDraft, onSave, onCancel, t
           <Field label="Product" hint="Prefer NRML for FO">
             <Select value={v("product", "NRML")} onChange={(x) => set("product", x)} options={products} />
           </Field>
-          <Field label="Default Lots">
+          <Field label="Default Lots" hint="Qty = lots × underlying lot size">
             <input
               type="number"
               min={1}
