@@ -1,11 +1,45 @@
 const BASE = "";
+const TOKEN_KEY = "apex_fo_token";
+
+export function getAuthToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function clearAuthToken() {
+  setAuthToken("");
+}
 
 async function req(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {}),
+  };
+  const token = getAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
+    credentials: "include",
   });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      clearAuthToken();
+      window.dispatchEvent(new CustomEvent("apex-fo-auth-lost"));
+    }
     let msg = res.statusText;
     try {
       const body = await res.json();
@@ -13,10 +47,18 @@ async function req(path, options = {}) {
     } catch {}
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }
+  if (res.status === 204) return null;
   return res.json();
 }
 
 export const api = {
+  authStatus: () => req("/api/auth/status"),
+  login: (pin) =>
+    req("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    }),
+  logout: () => req("/api/auth/logout", { method: "POST" }),
   underlyings: (exchange) =>
     req(`/api/market/underlyings${exchange ? `?exchange=${exchange}` : ""}`),
   expiries: (symbol) => req(`/api/market/expiries/${symbol}`),

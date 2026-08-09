@@ -173,7 +173,7 @@ function Field({ label, children, className = "" }) {
   );
 }
 
-export default function App() {
+export default function App({ onLock }) {
   const [tab, setTab] = useState("builder");
   const [underlyings, setUnderlyings] = useState([]);
   const [templates, setTemplates] = useState([]);
@@ -669,6 +669,14 @@ export default function App() {
                 : "—"}
             </strong>
           </span>
+          <button
+            className="btn"
+            type="button"
+            title="Lock dashboard"
+            onClick={() => onLock?.()}
+          >
+            Lock
+          </button>
           <button
             className="btn btn-warn"
             onClick={() =>

@@ -16,9 +16,11 @@ if _env.exists():
     except ImportError:
         pass
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.api import auth as auth_api
 from app.api.routes import router
 from app.brokers.runtime import runtime
 from app.core.settings import get_settings, reload_settings
@@ -33,9 +35,10 @@ async def lifespan(app: FastAPI):
     runtime.ensure_started()
     engine.start()
     logging.getLogger("options").info(
-        "Started in %s mode (base=%s)",
+        "Started in %s mode (base=%s) pin_gate=%s",
         settings.trading_mode,
         settings.jainam_base_url,
+        auth_api.auth_required(),
     )
     yield
     engine.stop()
@@ -60,6 +63,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def dashboard_pin_gate(request: Request, call_next):
+    path = request.url.path
+    if path == "/health" or path.startswith("/api/auth/"):
+        return await call_next(request)
+    if path.startswith("/api/") and auth_api.auth_required():
+        token = auth_api.extract_token(
+            request, request.headers.get("authorization")
+        )
+        if auth_api.verify_token(token) is None:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Access code required"},
+            )
+    return await call_next(request)
+
+
+app.include_router(auth_api.router, prefix="/api")
 app.include_router(router, prefix="/api")
 
 
@@ -75,4 +97,5 @@ def health():
         "interactive_keys": s.interactive_ready(),
         "market_keys": s.market_ready(),
         "client_id_set": bool(s.jainam_client_id),
+        "auth_required": auth_api.auth_required(),
     }

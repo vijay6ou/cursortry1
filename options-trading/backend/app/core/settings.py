@@ -69,6 +69,12 @@ class Settings(BaseSettings):
         default="I_UNDERSTAND_LIVE_ORDERS", alias="LIVE_CONFIRM_PHRASE"
     )
 
+    # Dashboard gate — exactly 6 digits enables PIN protection (empty = open local)
+    dashboard_pin: Optional[str] = Field(default=None, alias="DASHBOARD_PIN")
+    dashboard_session_secret: Optional[str] = Field(
+        default=None, alias="DASHBOARD_SESSION_SECRET"
+    )
+
     @property
     def is_live(self) -> bool:
         return self.trading_mode.upper() == "LIVE"
