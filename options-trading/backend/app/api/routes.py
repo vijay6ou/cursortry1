@@ -103,7 +103,8 @@ def broker_login():
             live_market.stop()
         except Exception:
             pass
-        result = jainam_client.login_all()
+        # force=True — explicit user action may refresh tokens
+        result = jainam_client.login_all(force=True)
         try:
             count = live_instruments.load(force=True)
             result["instruments_loaded"] = count
@@ -115,6 +116,8 @@ def broker_login():
         return {"ok": True, "data": result, "status": status_fn()}
     except JainamAPIError as exc:
         raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(503, f"Broker login failed: {exc}")
 
 
 @router.post("/broker/logout")

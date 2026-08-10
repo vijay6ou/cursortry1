@@ -280,7 +280,7 @@ export default function App({ onLock }) {
     return () => clearInterval(id);
   }, [refreshTags]);
 
-  // Real broker heartbeat — separate from book refresh
+  // Real broker heartbeat. Backend only auto-repairs on auth death — not TLS hiccups.
   useEffect(() => {
     let cancelled = false;
     const tick = async () => {
@@ -300,7 +300,7 @@ export default function App({ onLock }) {
       }
     };
     tick();
-    const id = setInterval(tick, 8000);
+    const id = setInterval(tick, 12000);
     return () => {
       cancelled = true;
       clearInterval(id);

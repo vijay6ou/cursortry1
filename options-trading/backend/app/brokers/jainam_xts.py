@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from datetime import datetime
 from typing import Any, Optional
 from uuid import uuid4
@@ -23,6 +24,35 @@ from app.core.settings import Settings, get_settings
 from app.models.schemas import Order, Position
 
 logger = logging.getLogger("options.jainam")
+
+_TRANSIENT_NETWORK = (
+    "handshake",
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "connection reset",
+    "connecterror",
+    "network is unreachable",
+    "name or service not known",
+    "ssl",
+)
+
+_AUTH_DEAD = (
+    "Invalid Token",
+    "Token/Authorization",
+    "Unauthorized",
+    "e-session-",
+)
+
+
+def is_transient_network_error(err: Any) -> bool:
+    s = str(err or "").lower()
+    return any(t in s for t in _TRANSIENT_NETWORK)
+
+
+def is_auth_session_error(err: Any) -> bool:
+    s = str(err or "")
+    return any(t in s for t in _AUTH_DEAD)
 
 EXCHANGE_SEGMENT = {
     Exchange.NSEFO: "NSEFO",
@@ -73,6 +103,9 @@ class JainamXTSClient:
         self.market_logged_in: bool = False
         self.last_error: Optional[str] = None
         self._verify = not self.settings.jainam_disable_ssl_verify
+        self._http: Optional[httpx.Client] = None
+        self._last_login_at: float = 0.0
+        self._login_generation: int = 0
 
     @property
     def root(self) -> str:
@@ -82,11 +115,31 @@ class JainamXTSClient:
     def market_root_prefix(self) -> str:
         return f"/{self.settings.jainam_market_prefix.strip('/')}"
 
+    def _timeout(self) -> httpx.Timeout:
+        # Split timeouts: SSL handshake to Jainam can be slow from cloud VPS.
+        total = float(self.settings.jainam_timeout_seconds or 30.0)
+        connect = max(20.0, min(total, 45.0))
+        read = max(total, 45.0)
+        return httpx.Timeout(connect=connect, read=read, write=read, pool=connect)
+
     def _client(self) -> httpx.Client:
-        return httpx.Client(
-            timeout=self.settings.jainam_timeout_seconds,
-            verify=self._verify,
-        )
+        """Reuse one HTTP client — fresh clients force a new TLS handshake each call."""
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.Client(
+                timeout=self._timeout(),
+                verify=self._verify,
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+                http2=False,
+            )
+        return self._http
+
+    def _reset_http(self) -> None:
+        if self._http is not None:
+            try:
+                self._http.close()
+            except Exception:
+                pass
+            self._http = None
 
     def _request(
         self,
@@ -97,20 +150,57 @@ class JainamXTSClient:
         json_body: Any = None,
         params: Optional[dict] = None,
         data: Any = None,
+        retries: int = 3,
     ) -> dict:
         url = path if path.startswith("http") else f"{self.root}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = token
-        with self._client() as client:
-            resp = client.request(
-                method,
-                url,
-                headers=headers,
-                json=json_body if data is None else None,
-                content=data,
-                params=params,
-            )
+
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                client = self._client()
+                resp = client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=json_body if data is None else None,
+                    content=data,
+                    params=params,
+                )
+                break
+            except (
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.PoolTimeout,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+            ) as exc:
+                last_exc = exc
+                logger.warning(
+                    "Jainam %s %s network attempt %s/%s: %s",
+                    method,
+                    path,
+                    attempt,
+                    retries,
+                    exc,
+                )
+                self._reset_http()
+                if attempt >= retries:
+                    self.last_error = str(exc)
+                    raise JainamAPIError(
+                        f"Broker network timeout/unreachable: {exc}",
+                        {"transient": True},
+                    ) from exc
+                time.sleep(min(1.5 * attempt, 4.0))
+            except httpx.HTTPError as exc:
+                self.last_error = str(exc)
+                raise JainamAPIError(f"Broker HTTP error: {exc}") from exc
+        else:
+            raise JainamAPIError(f"Broker network timeout/unreachable: {last_exc}")
+
         try:
             payload = resp.json()
         except Exception:
@@ -241,13 +331,43 @@ class JainamXTSClient:
         logger.info("Market data login OK")
         return result
 
-    def login_all(self) -> dict:
+    def login_all(self, *, force: bool = False) -> dict:
         with self._lock:
             # Pick up latest .env / mode after reload_settings()
             self.settings = get_settings()
             self._verify = not self.settings.jainam_disable_ssl_verify
+            now = time.time()
+            # Avoid stacked logins from ping-repair + UI — each login kills prior tokens.
+            if (
+                not force
+                and self.interactive_logged_in
+                and self.market_logged_in
+                and self.interactive_token
+                and self.market_token
+                and (now - self._last_login_at) < 60
+            ):
+                logger.info("Reuse fresh Jainam session (%.0fs old)", now - self._last_login_at)
+                return {
+                    "interactive": {
+                        "userID": self.user_id,
+                        "isInvestorClient": self.is_investor_client,
+                        "clientCodes": self.client_codes,
+                    },
+                    "market": {"loggedIn": self.market_logged_in},
+                    "uniqueKeySet": bool(self.unique_key),
+                    "connectionString": self.connection_string,
+                    "reused": True,
+                }
+
+            self._login_generation += 1
+            gen = self._login_generation
             interactive = self.interactive_login()
             market = self.market_login()
+            # Another login started while we held the lock? (shouldn't with RLock same thread)
+            if gen != self._login_generation:
+                logger.warning("Login generation superseded — keeping newest tokens")
+            self._last_login_at = time.time()
+            self.last_error = None
             return {
                 "interactive": {
                     "userID": self.user_id,
@@ -257,6 +377,7 @@ class JainamXTSClient:
                 "market": {"loggedIn": self.market_logged_in},
                 "uniqueKeySet": bool(self.unique_key),
                 "connectionString": self.connection_string,
+                "reused": False,
             }
 
     def logout(self) -> None:

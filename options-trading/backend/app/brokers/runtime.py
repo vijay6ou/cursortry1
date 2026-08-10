@@ -5,7 +5,13 @@ from __future__ import annotations
 import logging
 
 from app.brokers import simulator as sim_mod
-from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
+from app.brokers.jainam_xts import (
+    JainamAPIError,
+    is_auth_session_error,
+    is_transient_network_error,
+    jainam_broker,
+    jainam_client,
+)
 from app.core.settings import get_settings, reload_settings
 from app.market import feed as sim_feed_mod
 from app.market.live_feed import live_market
@@ -196,29 +202,49 @@ def _derive_connection_health(jstatus: dict, feed: dict) -> dict:
         except Exception:
             age = None
 
-    token_dead = bool(
-        last_err
-        and any(
-            s in str(last_err)
-            for s in ("Invalid Token", "Token/Authorization", "not found", "Unauthorized")
-        )
-    )
+    auth_dead = bool(last_err and is_auth_session_error(last_err))
+    transient = bool(last_err and is_transient_network_error(last_err))
 
-    if not interactive or not market or token_dead:
-        # Clear stale flags so UI cannot keep saying "logged in"
-        if token_dead:
-            jainam_client.interactive_logged_in = False
-            jainam_client.market_logged_in = False
+    # Only kill session flags on real auth failures — never on TLS/handshake timeouts
+    if auth_dead:
+        jainam_client.interactive_logged_in = False
+        jainam_client.market_logged_in = False
         return {
-            "state": "LOGIN_REQUIRED" if not interactive or not market or token_dead else "DISCONNECTED",
+            "state": "LOGIN_REQUIRED",
+            "detail": f"Broker session dead ({last_err}). Click Go LIVE + Login.",
+            "interactive_ok": False,
+            "market_ok": False,
+            "feed_ok": False,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    if not interactive or not market:
+        return {
+            "state": "LOGIN_REQUIRED",
             "detail": (
-                f"Broker session dead ({last_err}). Click Go LIVE + Login."
-                if last_err
-                else "Not logged in to Jainam. Click Go LIVE + Login."
+                f"Broker network hiccup ({last_err}). Will retry — or click Go LIVE + Login."
+                if transient and last_err
+                else (
+                    f"Not logged in to Jainam ({last_err}). Click Go LIVE + Login."
+                    if last_err
+                    else "Not logged in to Jainam. Click Go LIVE + Login."
+                )
             ),
             "interactive_ok": False,
             "market_ok": False,
             "feed_ok": False,
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    if transient:
+        return {
+            "state": "DEGRADED",
+            "detail": f"Broker network hiccup ({last_err}) — session kept, retrying",
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": bool(feed_running and age is not None and age <= 20),
             "last_tick_age_sec": age,
             "ping_ms": None,
         }
@@ -234,7 +260,7 @@ def _derive_connection_health(jstatus: dict, feed: dict) -> dict:
             "ping_ms": None,
         }
 
-    if age is None or age > 15:
+    if age is None or age > 20:
         return {
             "state": "DEGRADED",
             "detail": (
@@ -302,9 +328,12 @@ def broker_ping(*, auto_repair: bool = True) -> dict:
             "orders": len(book) if isinstance(book, list) else 0,
         }
     except Exception as exc:
-        result["interactive"] = {"ok": False, "error": str(exc)}
-        jainam_client.interactive_logged_in = False
-        jainam_client.last_error = str(exc)
+        err = str(exc)
+        result["interactive"] = {"ok": False, "error": err}
+        jainam_client.last_error = err
+        # Only clear login flag on auth death — keep session across TLS hiccups
+        if is_auth_session_error(err):
+            jainam_client.interactive_logged_in = False
 
     # Market ping — one index quote
     try:
@@ -326,18 +355,22 @@ def broker_ping(*, auto_repair: bool = True) -> dict:
             ltp = float(row.get("LastTradedPrice") or 0) or None
         if ltp:
             live_market.set_spot("NIFTY", ltp)
+            live_market.last_error = None
         result["market"] = {"ok": True, "nifty_ltp": ltp}
         # Ensure feed is running after a good market ping
         if not live_market._running:
             live_market.activate()
             result["feed_restarted"] = True
     except Exception as exc:
-        result["market"] = {"ok": False, "error": str(exc)}
-        jainam_client.market_logged_in = False
-        jainam_client.last_error = str(exc)
-        live_market.last_error = str(exc)
+        err = str(exc)
+        result["market"] = {"ok": False, "error": err}
+        jainam_client.last_error = err
+        live_market.last_error = err
+        if is_auth_session_error(err):
+            jainam_client.market_logged_in = False
 
-    # Auto-repair once on token death
+    # Auto-repair only on auth death — never re-login on handshake timeouts
+    # (stacked logins invalidate the previous market token and cause e-session-0007).
     if auto_repair and (
         not result["interactive"]["ok"] or not result["market"]["ok"]
     ):
@@ -346,16 +379,17 @@ def broker_ping(*, auto_repair: bool = True) -> dict:
             or result["market"].get("error")
             or ""
         )
-        if any(s in err for s in ("Invalid Token", "Token/Authorization", "Unauthorized")):
+        if is_auth_session_error(err):
             try:
                 live_market.stop()
-                jainam_client.login_all()
+                jainam_client.login_all(force=True)
                 activate_live_after_login()
                 result["repaired"] = True
-                # re-ping once without recursive repair
                 return broker_ping(auto_repair=False)
             except Exception as exc:
                 result["repair_error"] = str(exc)
+        elif is_transient_network_error(err):
+            result["repair_skipped"] = "transient_network"
 
     result["ping_ms"] = round((time.perf_counter() - started) * 1000, 1)
     result["ok"] = bool(result["interactive"]["ok"] and result["market"]["ok"])

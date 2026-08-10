@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     jainam_disable_ssl_verify: bool = Field(
         default=True, alias="JAINAM_DISABLE_SSL_VERIFY"
     )
-    jainam_timeout_seconds: float = Field(default=30.0, alias="JAINAM_TIMEOUT_SECONDS")
+    jainam_timeout_seconds: float = Field(default=45.0, alias="JAINAM_TIMEOUT_SECONDS")
 
     # Safety: require explicit confirmation string before LIVE execute
     live_confirm_phrase: str = Field(
