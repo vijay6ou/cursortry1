@@ -239,28 +239,29 @@ class PortfolioEngine:
             n = 0
             with self._lock:
                 for snap in snaps:
-                    cfg_raw = snap.get("config") or snap
+                    rt = None
                     try:
-                        cfg = PortfolioConfig.model_validate(cfg_raw)
+                        if snap.get("runtime"):
+                            # v2 — full runtime with fills/PnL/baselines
+                            rt = PortfolioRuntime.model_validate(snap["runtime"])
+                        else:
+                            # v1 legacy — config only, comes back disabled
+                            cfg = PortfolioConfig.model_validate(snap.get("config") or snap)
+                            rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.DISABLED)
+                            rt.legs = [
+                                LegRuntime(
+                                    config=leg,
+                                    status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
+                                )
+                                for leg in cfg.legs
+                            ]
                     except Exception as exc:
                         logger.warning("Skip bad portfolio snapshot: %s", exc)
                         continue
-                    if cfg.id in self.portfolios:
+                    if rt.config.id in self.portfolios:
                         continue
-                    # Always reload as DISABLED — user re-executes intentionally
-                    rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.DISABLED)
-                    rt.legs = [
-                        LegRuntime(
-                            config=leg,
-                            status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
-                        )
-                        for leg in cfg.legs
-                    ]
-                    msgs = snap.get("messages") or []
-                    if msgs:
-                        rt.messages.extend([str(m) for m in msgs[-5:]])
-                    rt.messages.append("Restored from disk after restart")
-                    self.portfolios[cfg.id] = rt
+                    self._restore_fixups(rt)
+                    self.portfolios[rt.config.id] = rt
                     self._refresh_values(rt)
                     n += 1
             logger.info("Loaded %s portfolios from %s", n, portfolios_path())
@@ -269,8 +270,75 @@ class PortfolioEngine:
             logger.exception("Portfolio load failed: %s", exc)
             return 0
 
+    _OPENISH = (LegStatus.OPEN, LegStatus.PARTIAL)
+    _CARRYABLE = (
+        LegStatus.OPEN,
+        LegStatus.PARTIAL,
+        LegStatus.PENDING,
+        LegStatus.IDLE,
+        LegStatus.WAIT_AND_TRADE,
+        LegStatus.RANGE_BREAKOUT,
+        LegStatus.REENTRY_WAITING,
+    )
+
+    def _sweep_expired_legs(self, rt: PortfolioRuntime) -> bool:
+        """Close legs whose contract expired (not carried to next day).
+
+        Returns True when anything changed.
+        """
+        today = self.now().date()
+        changed = False
+        for leg in rt.legs:
+            exp = leg.config.expiry or rt.config.expiry
+            if not exp or exp >= today:
+                continue
+            if leg.status in self._CARRYABLE:
+                if leg.status in self._OPENISH:
+                    leg.notes.append(
+                        f"Contract expired {exp} — settled by exchange, not carried"
+                    )
+                    leg.exit_time = self.now()
+                else:
+                    leg.notes.append(f"Contract expired {exp} — leg dropped")
+                leg.status = LegStatus.COMPLETED
+                leg.filled_qty = 0
+                changed = True
+        return changed
+
+    def _restore_fixups(self, rt: PortfolioRuntime) -> None:
+        """Post-restore sanity: expired contracts closed, running books resume."""
+        rt.messages = list(rt.messages or [])[-30:]
+        self._sweep_expired_legs(rt)
+        still_open = any(l.status in self._OPENISH for l in rt.legs)
+        if rt.status in (
+            PortfolioStatus.ACTIVE,
+            PortfolioStatus.EXECUTING,
+            PortfolioStatus.MONITORING,
+        ):
+            if still_open:
+                # Resume monitoring — fills, entry premiums and SL baselines are
+                # intact, so Tgt/SL exit criteria keep working.
+                if rt.status == PortfolioStatus.EXECUTING:
+                    rt.status = PortfolioStatus.ACTIVE
+                rt.messages.append(
+                    "Restored after restart — monitoring resumed, PnL & exits intact"
+                )
+            else:
+                rt.status = (
+                    PortfolioStatus.COMPLETED
+                    if any(l.status == LegStatus.COMPLETED for l in rt.legs)
+                    else PortfolioStatus.DISABLED
+                )
+                rt.completed_at = rt.completed_at or self.now()
+                rt.messages.append(
+                    "Restored after restart — no open contracts (expired or closed)"
+                )
+        elif rt.status == PortfolioStatus.WAITING_REENTRY:
+            rt.status = PortfolioStatus.ACTIVE if still_open else PortfolioStatus.DISABLED
+
     def stop(self) -> None:
         self._running = False
+        self.persist()
         from app.brokers.runtime import runtime
 
         try:
@@ -900,6 +968,9 @@ class PortfolioEngine:
         return rt
 
     # ------------------------------------------------------------------ monitor loop
+    _last_persist_mono = 0.0
+    _last_seen_ist_date: Optional[date] = None
+
     def _monitor_loop(self) -> None:
         while self._running:
             try:
@@ -912,10 +983,42 @@ class PortfolioEngine:
                             rt.messages.append(f"Error: {exc}")
                     self._tick_strategy_limits()
                     self._tick_user_limits()
+                    self._tick_day_rollover()
                 self._record_pnl_tick()
+                # Continuous memory: snapshot the live book every ~15s so a
+                # crash/deploy never loses fills, PnL baselines, or Tgt/SL state
+                if time.monotonic() - self._last_persist_mono > 15.0:
+                    self._last_persist_mono = time.monotonic()
+                    self.persist()
             except Exception:
                 logger.exception("monitor loop error")
             time.sleep(0.35)
+
+    def _tick_day_rollover(self) -> None:
+        """Once per new IST day: close expired contracts, complete emptied books.
+
+        Positional portfolios carry across days (sqoff-time already skips them);
+        expired legs are settled by the exchange and must not be carried.
+        """
+        today = self.now().date()
+        if self._last_seen_ist_date == today:
+            return
+        first_run = self._last_seen_ist_date is None
+        self._last_seen_ist_date = today
+        if first_run:
+            return
+        for rt in self.portfolios.values():
+            if not self._sweep_expired_legs(rt):
+                continue
+            still_open = any(l.status in self._OPENISH for l in rt.legs)
+            if not still_open and rt.status in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+            ):
+                rt.status = PortfolioStatus.COMPLETED
+                rt.completed_at = self.now()
+                rt.messages.append("Day rollover — all contracts expired, book closed")
 
     _PNL_SESSION_START = dtime(9, 15)
     _PNL_SESSION_END = dtime(15, 40)

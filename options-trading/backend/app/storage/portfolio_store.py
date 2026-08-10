@@ -140,9 +140,9 @@ def load_pnl_ticks(day: str) -> list[dict[str, Any]]:
 
 
 def runtime_to_snapshot(rt: Any) -> dict[str, Any]:
-    cfg = rt.config.model_dump(mode="json")
-    return {
-        "config": cfg,
-        "status": getattr(rt.status, "value", str(rt.status)),
-        "messages": list(rt.messages or [])[-20:],
-    }
+    """Full runtime snapshot — legs, fills, avg entries, PnL, Tgt/SL baselines.
+
+    Restart must not lose the live book: exit criteria only work if the
+    entry premiums / filled qty / SL prices survive.
+    """
+    return {"version": 2, "runtime": rt.model_dump(mode="json")}
