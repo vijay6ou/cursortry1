@@ -745,9 +745,10 @@ class JainamBroker:
 
     def place_order(self, order: Order) -> Order:
         with self._lock:
+            from app.market.qty_rules import infer_underlying, normalize_order_qty
+
             iid = self.instrument_ids.get(order.trading_symbol)
             if iid is None:
-                # try parse from token if numeric
                 try:
                     iid = int(order.trading_symbol)
                 except ValueError:
@@ -756,47 +757,120 @@ class JainamBroker:
                     self.orders[order.id] = order
                     return order
 
-            try:
-                result = self.client.place_order(
-                    exchange_segment=EXCHANGE_SEGMENT.get(order.exchange, order.exchange.value),
-                    exchange_instrument_id=iid,
-                    product_type=order.product.value,
-                    order_type=ORDER_TYPE_MAP.get(order.order_type, "Market"),
-                    order_side=order.transaction.value,
-                    quantity=order.qty,
-                    limit_price=order.price or 0,
-                    stop_price=order.trigger_price or 0,
-                    order_unique_identifier=order.id,
-                )
-            except JainamAPIError as exc:
+            lot, freeze, slices = normalize_order_qty(
+                order.qty,
+                symbol=infer_underlying(order.trading_symbol),
+                trading_symbol=order.trading_symbol,
+                exchange_instrument_id=int(iid),
+            )
+            if not slices:
                 order.status = OrderStatus.REJECTED
-                order.message = str(exc)
-                order.updated_at = datetime.utcnow()
+                order.message = (
+                    f"Qty {order.qty} not a multiple of lot size {lot} "
+                    f"(freeze={freeze})"
+                )
                 self.orders[order.id] = order
                 return order
 
-            app_id = (
-                result.get("AppOrderID")
-                or result.get("appOrderID")
-                or (result.get("result") or {}).get("AppOrderID")
+            if len(slices) == 1:
+                order.qty = slices[0]
+                return self._place_single_locked(order, int(iid))
+
+            # Auto-slice above freeze qty into lot-legal child orders
+            parent_id = order.id
+            filled_total = 0
+            avg_sum = 0.0
+            messages: list[str] = []
+            last_status = OrderStatus.REJECTED
+            for i, sq in enumerate(slices):
+                child = order.model_copy(deep=True)
+                child.id = f"{parent_id}-s{i}"
+                child.qty = sq
+                child.filled_qty = 0
+                child.avg_price = None
+                child.status = OrderStatus.PENDING
+                child.message = ""
+                placed = self._place_single_locked(child, int(iid))
+                messages.append(f"{sq}:{placed.status.value}:{placed.message}")
+                last_status = placed.status
+                if placed.status == OrderStatus.COMPLETE and placed.filled_qty > 0:
+                    filled_total += placed.filled_qty
+                    avg_sum += (placed.avg_price or 0) * placed.filled_qty
+                elif placed.status == OrderStatus.REJECTED and filled_total <= 0:
+                    order.status = OrderStatus.REJECTED
+                    order.message = (
+                        f"Slice rejected (lot={lot} freeze={freeze}): {placed.message}"
+                    )
+                    order.qty = sum(slices)
+                    self.orders[order.id] = order
+                    return order
+                else:
+                    # stop placing further slices on non-complete
+                    break
+
+            order.qty = sum(slices)
+            order.filled_qty = filled_total
+            order.avg_price = (avg_sum / filled_total) if filled_total else None
+            if filled_total >= order.qty:
+                order.status = OrderStatus.COMPLETE
+            elif filled_total > 0:
+                order.status = OrderStatus.PARTIAL
+            else:
+                order.status = last_status
+            order.message = (
+                f"Sliced {len(slices)}x (lot={lot} freeze≤{freeze}): "
+                + "; ".join(messages)
             )
-            order.message = f"Placed AppOrderID={app_id}"
-            order.status = OrderStatus.OPEN
-            if app_id:
-                order.id = str(app_id)
             order.updated_at = datetime.utcnow()
             self.orders[order.id] = order
-
-            # Poll briefly for fill
-            try:
-                hist = self.client.get_order_history(order.id)
-                self._apply_history(order, hist)
-            except Exception as exc:
-                logger.warning("Order history poll failed: %s", exc)
-
-            if order.status == OrderStatus.COMPLETE:
-                self._update_position(order)
+            if order.status in (OrderStatus.COMPLETE, OrderStatus.PARTIAL) and filled_total > 0:
+                # Position already updated per child; ensure aggregate mirrors filled total
+                pass
             return order
+
+    def _place_single_locked(self, order: Order, iid: int) -> Order:
+        """Place one gateway order. Caller must hold self._lock."""
+        try:
+            result = self.client.place_order(
+                exchange_segment=EXCHANGE_SEGMENT.get(order.exchange, order.exchange.value),
+                exchange_instrument_id=iid,
+                product_type=order.product.value,
+                order_type=ORDER_TYPE_MAP.get(order.order_type, "Market"),
+                order_side=order.transaction.value,
+                quantity=order.qty,
+                limit_price=order.price or 0,
+                stop_price=order.trigger_price or 0,
+                order_unique_identifier=order.id,
+            )
+        except JainamAPIError as exc:
+            order.status = OrderStatus.REJECTED
+            order.message = str(exc)
+            order.updated_at = datetime.utcnow()
+            self.orders[order.id] = order
+            return order
+
+        app_id = (
+            result.get("AppOrderID")
+            or result.get("appOrderID")
+            or (result.get("result") or {}).get("AppOrderID")
+        )
+        order.message = f"Placed AppOrderID={app_id}"
+        order.status = OrderStatus.OPEN
+        if app_id:
+            order.id = str(app_id)
+        order.updated_at = datetime.utcnow()
+        self.orders[order.id] = order
+
+        # Poll briefly for fill
+        try:
+            hist = self.client.get_order_history(order.id)
+            self._apply_history(order, hist)
+        except Exception as exc:
+            logger.warning("Order history poll failed: %s", exc)
+
+        if order.status == OrderStatus.COMPLETE:
+            self._update_position(order)
+        return order
 
     def _apply_history(self, order: Order, hist: list[dict]) -> None:
         if not hist:
@@ -1110,15 +1184,21 @@ class JainamBroker:
                 return True
         return False
 
-    def _resolve_part_qty(self, open_qty: int, value: str, action: str) -> int:
+    def _resolve_part_qty(self, open_qty: int, value: str, action: str, lot_size: int = 1) -> int:
+        from app.market.qty_rules import align_qty
+
+        lot = max(1, int(lot_size or 1))
         raw = (value or "").strip()
         if raw.endswith("%"):
             pct = float(raw[:-1] or 0)
             qty = int(round(open_qty * pct / 100.0))
         else:
+            # Absolute qty in shares; also accept lot-count if tiny vs open_qty
             qty = int(float(raw or 0))
+        qty = align_qty(qty, lot)
         if action == "exit":
-            return max(0, min(open_qty, qty))
+            open_aligned = align_qty(open_qty, lot) or open_qty
+            return max(0, min(open_aligned, qty))
         return max(0, qty)
 
     def adjust_live_position(
@@ -1133,6 +1213,8 @@ class JainamBroker:
         product: str = "NRML",
     ) -> dict:
         """part_exit / part_entry / squareoff against live Jainam net position."""
+        from app.market.qty_rules import align_qty, infer_underlying, resolve_lot_and_freeze
+
         positions = self.list_positions()
         pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
         if not pos and exchange_instrument_id:
@@ -1150,20 +1232,27 @@ class JainamBroker:
             raise JainamAPIError(f"Missing exchangeInstrumentID for {trading_symbol}")
 
         self.register_instrument(trading_symbol, int(iid))
-        open_qty = pos.qty
+        lot, _freeze = resolve_lot_and_freeze(
+            infer_underlying(trading_symbol),
+            trading_symbol=trading_symbol,
+            exchange_instrument_id=int(iid),
+        )
+        open_qty = align_qty(abs(int(pos.qty)), lot) or abs(int(pos.qty))
         if action == "squareoff":
             qty = open_qty
             side = "SELL" if pos.transaction == TransactionType.BUY else "BUY"
         elif action == "part_exit":
-            qty = self._resolve_part_qty(open_qty, value, "exit")
+            qty = self._resolve_part_qty(open_qty, value, "exit", lot)
             side = "SELL" if pos.transaction == TransactionType.BUY else "BUY"
         elif action == "part_entry":
-            qty = self._resolve_part_qty(open_qty, value, "entry")
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
             side = pos.transaction.value
         else:
             raise JainamAPIError(f"Unknown action {action}")
         if qty <= 0:
-            raise JainamAPIError("Quantity resolved to 0")
+            raise JainamAPIError(
+                f"Quantity resolved to 0 (lot={lot}; value={value!r}; open={open_qty})"
+            )
 
         order = Order(
             portfolio_id=pos.portfolio_id or "LIVE",
@@ -1183,8 +1272,10 @@ class JainamBroker:
             "ok": placed.status != OrderStatus.REJECTED,
             "order": placed.model_dump(mode="json"),
             "action": action,
-            "qty": qty,
+            "qty": placed.filled_qty or qty,
             "side": side,
+            "lot_size": lot,
+            "slices": getattr(placed, "message", ""),
         }
 
     def compute_roll_plan(
@@ -1277,16 +1368,23 @@ class JainamBroker:
             if target_strike == cur and mode == "closer_atm":
                 target_strike = atm
 
-        # qty from value percent / lots
-        abs_qty = abs(int(pos.qty))
+        # qty from value percent / lots — always a lot multiple
+        from app.market.qty_rules import align_qty, resolve_lot_and_freeze
+
+        lot, _fr = resolve_lot_and_freeze(
+            underlying,
+            trading_symbol=trading_symbol,
+            exchange_instrument_id=getattr(pos, "exchange_instrument_id", None),
+        )
+        abs_qty = align_qty(abs(int(pos.qty)), lot) or abs(int(pos.qty))
         v = (value or "100%").strip()
         if v.endswith("%"):
             pct = float(v[:-1] or 100)
-            qty = max(1, int(round(abs_qty * pct / 100.0))) if abs_qty else 0
+            qty = align_qty(int(round(abs_qty * pct / 100.0)), lot) if abs_qty else 0
             if pct >= 100:
                 qty = abs_qty
         else:
-            qty = max(1, int(float(v)))
+            qty = align_qty(max(1, int(float(v))), lot)
             qty = min(qty, abs_qty) if abs_qty else qty
 
         from_sym = trading_symbol
@@ -1310,6 +1408,7 @@ class JainamBroker:
             "steps": steps,
             "roll_mode": mode,
             "qty": qty,
+            "lot_size": lot,
             "position_qty": abs_qty,
             "value": value,
             "summary": (

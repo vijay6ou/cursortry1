@@ -205,6 +205,15 @@ class LiveInstrumentStore:
                 count += 1
             self.loaded = count > 0
             self.last_error = None if self.loaded else "Empty master"
+            if self.loaded:
+                try:
+                    from app.market.qty_rules import sync_underlying_lots_from_live
+
+                    updated = sync_underlying_lots_from_live()
+                    if updated:
+                        logger.info("Synced live lot sizes: %s", updated)
+                except Exception as exc:
+                    logger.warning("Lot sync skipped: %s", exc)
             logger.info("Loaded %s live instruments", count)
             return count
 

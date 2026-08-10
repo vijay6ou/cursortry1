@@ -972,14 +972,31 @@ class PortfolioEngine:
                     leg.status = LegStatus.REJECTED
                     return False
 
-        lot_size = instrument_master.lot_size(cfg.symbol)
+        from app.market.qty_rules import align_qty, resolve_lot_and_freeze
+
+        iid = None
+        if getattr(leg, "symbol_token", None):
+            try:
+                iid = int(leg.symbol_token)
+            except (TypeError, ValueError):
+                iid = None
+        lot_size, _freeze = resolve_lot_and_freeze(
+            cfg.symbol,
+            trading_symbol=leg.trading_symbol,
+            exchange_instrument_id=iid,
+        )
         lots = leg.config.lots
         qty = qty_override if qty_override is not None else int(lots * lot_size * qty_multiplier)
+        qty = align_qty(qty, lot_size)
         if qty <= 0:
+            leg.notes.append(f"Qty not a multiple of lot size {lot_size}")
             return False
 
-        # order slicing
+        # order slicing (lot multiples, capped by freeze)
         slices = self._slice_qty(rt, qty, lot_size)
+        if not slices:
+            leg.notes.append(f"No legal order slices for qty={qty} lot={lot_size}")
+            return False
         filled_total = 0
         avg_sum = 0.0
 
@@ -1063,9 +1080,25 @@ class PortfolioEngine:
                 leg.notes.append("No position — skip exit")
                 return False
 
-        exit_qty = qty or leg.filled_qty
+        from app.market.qty_rules import align_qty, resolve_lot_and_freeze
+
+        iid = None
+        if getattr(leg, "symbol_token", None):
+            try:
+                iid = int(leg.symbol_token)
+            except (TypeError, ValueError):
+                iid = None
+        lot_size, _freeze = resolve_lot_and_freeze(
+            rt.config.symbol,
+            trading_symbol=leg.trading_symbol,
+            exchange_instrument_id=iid,
+        )
+        orig_filled = int(leg.filled_qty or 0)
+        exit_qty = align_qty(qty if qty is not None else orig_filled, lot_size)
         if exit_qty <= 0:
             return False
+        if qty is not None:
+            exit_qty = min(exit_qty, align_qty(orig_filled, lot_size) or orig_filled)
 
         # Cancel broker SL if any
         if leg.sl_order_id:
@@ -1086,26 +1119,51 @@ class PortfolioEngine:
             base = self._select_price(rt.config.price_type, q, is_buy)
             price = adjust_price(base, rt.config.exit.limit_price_adjust, is_buy)
 
-        order = Order(
-            portfolio_id=rt.config.id,
-            portfolio_name=rt.config.name,
-            leg_id=leg.config.id,
-            exchange=rt.config.exchange,
-            trading_symbol=leg.trading_symbol or "",
-            transaction=txn,
-            option_type=leg.config.option_type,
-            product=rt.config.product,
-            order_type=rt.config.exit.order_type,
-            qty=exit_qty,
-            price=price,
-            strategy_tag=rt.config.strategy_tag,
-            is_exit=True,
-        )
-        filled = broker.place_order(order)
-        leg.order_ids.append(filled.id)
-        if filled.status.value != "COMPLETE":
-            leg.notes.append(f"Exit pending/rejected: {filled.message}")
+        slices = self._slice_qty(rt, exit_qty, lot_size)
+        if not slices:
+            leg.notes.append(f"No legal exit slices for qty={exit_qty} lot={lot_size}")
             return False
+
+        filled_total = 0
+        avg_sum = 0.0
+        last_filled = None
+        for i, slice_qty in enumerate(slices):
+            if i > 0:
+                time.sleep(min(rt.config.other.slicing_wait_seconds, 2.0))
+            order = Order(
+                portfolio_id=rt.config.id,
+                portfolio_name=rt.config.name,
+                leg_id=leg.config.id,
+                exchange=rt.config.exchange,
+                trading_symbol=leg.trading_symbol or "",
+                transaction=txn,
+                option_type=leg.config.option_type,
+                product=rt.config.product,
+                order_type=rt.config.exit.order_type,
+                qty=slice_qty,
+                price=price,
+                strategy_tag=rt.config.strategy_tag,
+                is_exit=True,
+            )
+            filled = broker.place_order(order)
+            last_filled = filled
+            leg.order_ids.append(filled.id)
+            if filled.status.value != "COMPLETE":
+                leg.notes.append(f"Exit pending/rejected: {filled.message}")
+                if filled_total <= 0:
+                    return False
+                break
+            filled_total += filled.filled_qty
+            avg_sum += (filled.avg_price or 0) * filled.filled_qty
+
+        if filled_total <= 0 or last_filled is None:
+            return False
+
+        exit_qty = filled_total
+        filled = last_filled
+        filled.filled_qty = filled_total
+        filled.avg_price = (avg_sum / filled_total) if filled_total else filled.avg_price
+        filled.qty = exit_qty
 
         leg.exit_price = filled.avg_price
         leg.exit_time = self.now()
@@ -1116,10 +1174,10 @@ class PortfolioEngine:
             else:
                 leg.pnl += (leg.avg_entry_price - filled.avg_price) * exit_qty
 
-        if qty and qty < leg.filled_qty:
-            leg.filled_qty -= qty
+        if exit_qty < orig_filled:
+            leg.filled_qty = orig_filled - exit_qty
             leg.status = LegStatus.OPEN
-            leg.notes.append(f"Part exit {qty} @ {filled.avg_price} ({reason})")
+            leg.notes.append(f"Part exit {exit_qty} @ {filled.avg_price} ({reason})")
         else:
             if not keep_running:
                 leg.status = LegStatus.COMPLETED
@@ -2365,38 +2423,31 @@ class PortfolioEngine:
         return (prev < level <= cur) or (prev > level >= cur)
 
     def _slice_qty(self, rt: PortfolioRuntime, qty: int, lot_size: int) -> list[int]:
+        from app.market.qty_rules import resolve_lot_and_freeze, slice_quantity
+
+        lot, freeze = resolve_lot_and_freeze(rt.config.symbol)
+        lot = max(1, int(lot_size or lot))
         cfg = rt.config.other
-        freeze = instrument_master.meta(rt.config.symbol)["freeze_qty"]
-        if cfg.order_slicing.value == "NotReqd":
-            if qty <= freeze:
-                return [qty]
-            # auto time slice by freeze
-            slices = []
-            left = qty
-            while left > 0:
-                slices.append(min(left, freeze))
-                left -= freeze
-            return slices
-        per = max(cfg.lots_per_order * lot_size, lot_size)
-        slices = []
-        left = qty
-        while left > 0:
-            slices.append(min(left, per))
-            left -= per
-        return slices
+        lots_per = None
+        if cfg.order_slicing.value != "NotReqd":
+            lots_per = max(1, int(cfg.lots_per_order or 1))
+        return slice_quantity(qty, lot, freeze, lots_per_order=lots_per)
 
     def _calc_part_qty(self, leg: LegRuntime, value: str, action: str, lot_size: int) -> int:
+        from app.market.qty_rules import align_qty
+
         val, kind = parse_value(value)
         if val is None:
             return 0
+        lot = max(1, int(lot_size or 1))
         if kind == "percent":
             base = leg.filled_qty if action == "exit" else (leg.qty or leg.filled_qty)
             qty = int(base * val / 100)
         else:
-            qty = int(val * lot_size)
-        qty = max(lot_size, round(qty / lot_size) * lot_size) if qty > 0 else 0
+            qty = int(val * lot)
+        qty = align_qty(qty, lot)
         if action == "exit":
-            qty = min(qty, leg.filled_qty)
+            qty = min(qty, align_qty(leg.filled_qty, lot) or leg.filled_qty)
         return qty
 
     def _place_broker_sl(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:

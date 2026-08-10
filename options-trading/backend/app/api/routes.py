@@ -634,7 +634,17 @@ def quick_trade(req: QuickTradeRequest):
         raise HTTPException(404, "Unknown symbol")
     mult = max(1, int(req.lot_multiplier or 1))
     meta = UNDERLYINGS[req.symbol]
-    lot_size = int(meta.get("lot_size") or 1)
+    from app.market.qty_rules import resolve_lot_and_freeze
+
+    lot_size, _freeze = resolve_lot_and_freeze(req.symbol)
+    # Prefer first leg's live contract lot when provided
+    if req.legs:
+        first = req.legs[0]
+        lot_size, _freeze = resolve_lot_and_freeze(
+            req.symbol,
+            trading_symbol=getattr(first, "trading_symbol", None),
+            exchange_instrument_id=getattr(first, "exchange_instrument_id", None),
+        )
     exchange = meta["exchange"]
     product = Product.NRML if str(req.product).upper() != "MIS" else Product.MIS
 
@@ -658,8 +668,13 @@ def quick_trade(req: QuickTradeRequest):
         opt = str(leg.option_type or "").upper()
         if opt not in ("CE", "PE"):
             raise HTTPException(400, f"Invalid option_type on leg {i}")
+        leg_lot, _ = resolve_lot_and_freeze(
+            req.symbol,
+            trading_symbol=leg.trading_symbol,
+            exchange_instrument_id=getattr(leg, "exchange_instrument_id", None),
+        )
         lots = max(1, int(leg.lots or 1)) * mult
-        qty = lots * lot_size
+        qty = lots * leg_lot
         tsym = leg.trading_symbol
         order = Order(
             portfolio_id="CHAIN",

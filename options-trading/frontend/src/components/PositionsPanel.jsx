@@ -20,11 +20,20 @@ export function previewRoll(p, { mode, steps, value, underlyings }) {
     qty = Math.min(absQty, Math.max(1, Number(v) || 1));
   }
 
+  // Align to lot size so gateway never sees non-multiples
+  const underlyingGuess = m ? m[1] : String(tsym).split(/\s+/)[0];
+  const uMeta = (underlyings || []).find((x) => x.symbol === underlyingGuess);
+  const lot = Math.max(1, Number(uMeta?.lot_size || p.lot_size || 1));
+  qty = Math.floor(qty / lot) * lot;
+  if (qty <= 0 && absQty >= lot) qty = lot;
+  qty = Math.min(qty, Math.floor(absQty / lot) * lot || absQty);
+
   if (!m) {
     return {
       ok: false,
       summary: `Cannot parse ${tsym}`,
       qty,
+      lot_size: lot,
     };
   }
   const [, underlying, expS, opt, strikeS] = m;

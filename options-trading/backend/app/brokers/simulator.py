@@ -21,6 +21,23 @@ class SimulatorBroker:
 
     def place_order(self, order: Order) -> Order:
         with self._lock:
+            from app.market.qty_rules import infer_underlying, normalize_order_qty
+
+            lot, freeze, slices = normalize_order_qty(
+                order.qty,
+                symbol=infer_underlying(order.trading_symbol),
+                trading_symbol=order.trading_symbol,
+            )
+            if not slices:
+                order.status = OrderStatus.REJECTED
+                order.message = (
+                    f"Qty {order.qty} not a multiple of lot size {lot} (freeze={freeze})"
+                )
+                self.orders[order.id] = order
+                return order
+
+            # Simulator fills all slices in one shot (still validates lot/freeze rules)
+            order.qty = sum(slices)
             order.id = order.id or uuid4().hex[:12]
             order.placed_at = datetime.utcnow()
             order.updated_at = order.placed_at
@@ -55,7 +72,10 @@ class SimulatorBroker:
             order.avg_price = round(fill_price, 2)
             order.filled_qty = order.qty
             order.status = OrderStatus.COMPLETE
-            order.message = "Filled (simulator)"
+            if len(slices) > 1:
+                order.message = f"Filled (simulator, sliced {slices})"
+            else:
+                order.message = "Filled (simulator)"
             self.orders[order.id] = order
             self._update_position(order)
             return order
@@ -170,15 +190,20 @@ class SimulatorBroker:
         with self._lock:
             return key in self.positions and self.positions[key].qty > 0
 
-    def _resolve_part_qty(self, open_qty: int, value: str, action: str) -> int:
+    def _resolve_part_qty(self, open_qty: int, value: str, action: str, lot_size: int = 1) -> int:
+        from app.market.qty_rules import align_qty
+
+        lot = max(1, int(lot_size or 1))
         raw = (value or "").strip()
         if raw.endswith("%"):
             pct = float(raw[:-1] or 0)
             qty = int(round(open_qty * pct / 100.0))
         else:
             qty = int(float(raw or 0))
+        qty = align_qty(qty, lot)
         if action == "exit":
-            return max(0, min(open_qty, qty))
+            open_aligned = align_qty(open_qty, lot) or open_qty
+            return max(0, min(open_aligned, qty))
         return max(0, qty)
 
     def adjust_position(
@@ -192,6 +217,7 @@ class SimulatorBroker:
         """part_exit / part_entry / squareoff against simulator positions (incl. CHAIN)."""
         from app.core.enums import OptionType, Product
         from app.core.enums import Exchange as Ex
+        from app.market.qty_rules import align_qty, infer_underlying, resolve_lot_and_freeze
 
         positions = self.list_positions(portfolio_id)
         pos = next((p for p in positions if p.trading_symbol == trading_symbol), None)
@@ -203,7 +229,11 @@ class SimulatorBroker:
         if not pos:
             raise ValueError(f"No open position for {trading_symbol}")
 
-        open_qty = abs(int(pos.qty))
+        lot, _freeze = resolve_lot_and_freeze(
+            infer_underlying(trading_symbol),
+            trading_symbol=trading_symbol,
+        )
+        open_qty = align_qty(abs(int(pos.qty)), lot) or abs(int(pos.qty))
         if action == "squareoff":
             qty = open_qty
             side = (
@@ -212,19 +242,21 @@ class SimulatorBroker:
                 else TransactionType.BUY
             )
         elif action == "part_exit":
-            qty = self._resolve_part_qty(open_qty, value, "exit")
+            qty = self._resolve_part_qty(open_qty, value, "exit", lot)
             side = (
                 TransactionType.SELL
                 if pos.transaction == TransactionType.BUY
                 else TransactionType.BUY
             )
         elif action == "part_entry":
-            qty = self._resolve_part_qty(open_qty, value, "entry")
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
             side = pos.transaction
         else:
             raise ValueError(f"Unknown action {action}")
         if qty <= 0:
-            raise ValueError("Quantity resolved to 0")
+            raise ValueError(
+                f"Quantity resolved to 0 (lot={lot}; value={value!r}; open={open_qty})"
+            )
 
         order = Order(
             portfolio_id=pos.portfolio_id or "CHAIN",
@@ -245,8 +277,9 @@ class SimulatorBroker:
             "ok": placed.status != OrderStatus.REJECTED,
             "order": placed.model_dump(mode="json"),
             "action": action,
-            "qty": qty,
+            "qty": placed.filled_qty or qty,
             "side": side.value,
+            "lot_size": lot,
         }
 
 

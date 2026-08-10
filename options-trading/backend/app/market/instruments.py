@@ -47,7 +47,7 @@ UNDERLYINGS: dict[str, dict] = {
         "lot_size": 120,
         "strike_step": 25,
         "spot_base": 13000.0,
-        "freeze_qty": 2800,
+        "freeze_qty": 2760,  # 23 lots (exchange freeze ~2800 floored to lot)
         "tick_size": 0.05,
         "weekly": True,
         "index": True,
@@ -77,7 +77,7 @@ UNDERLYINGS: dict[str, dict] = {
         "lot_size": 500,
         "strike_step": 20,
         "spot_base": 2950.0,
-        "freeze_qty": 2501,
+        "freeze_qty": 2500,  # floor of exchange ~2501 to lot multiple
         "tick_size": 0.05,
         "weekly": False,
         "index": False,
@@ -87,7 +87,7 @@ UNDERLYINGS: dict[str, dict] = {
         "lot_size": 150,
         "strike_step": 50,
         "spot_base": 4100.0,
-        "freeze_qty": 700,
+        "freeze_qty": 600,  # 4 lots (floor of ~700)
         "tick_size": 0.05,
         "weekly": False,
         "index": False,
@@ -107,7 +107,7 @@ UNDERLYINGS: dict[str, dict] = {
         "lot_size": 550,
         "strike_step": 20,
         "spot_base": 1720.0,
-        "freeze_qty": 2700,
+        "freeze_qty": 2200,  # 4 lots (floor of ~2700)
         "tick_size": 0.05,
         "weekly": False,
         "index": False,
