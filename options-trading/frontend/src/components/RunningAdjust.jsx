@@ -52,7 +52,28 @@ export default function RunningAdjust({
 
   const confirm = isLive ? livePhrase : undefined;
 
-  const partLeg = (legId, pct, action) =>
+  const portfolioCtx = () => ({
+    portfolio_id: selectedId,
+    portfolio_name: selected.config?.name,
+    symbol: selected.config?.symbol,
+    status: selected.status,
+    pnl: selected.pnl,
+    legs_before: (selected.legs || []).map((l) => ({
+      leg_id: l.config?.id,
+      transaction: l.config?.transaction,
+      option_type: l.config?.option_type,
+      strike: l.resolved_strike ?? l.config?.strike ?? l.config?.relative_strike,
+      lots: l.config?.lots,
+      filled_qty: l.filled_qty,
+      status: l.status,
+      avg_entry_price: l.avg_entry_price,
+      trading_symbol: l.trading_symbol,
+      pnl: l.pnl,
+    })),
+  });
+
+  const partLeg = (legId, pct, action) => {
+    const leg = (selected.legs || []).find((l) => l.config?.id === legId);
     act(
       () =>
         api.part({
@@ -61,8 +82,23 @@ export default function RunningAdjust({
           value: pct,
           action,
         }),
-      `Leg ${legId} ${action} ${pct}`
+      `Leg ${legId} ${action} ${pct}`,
+      {
+        kind: "adjust",
+        details: {
+          ...portfolioCtx(),
+          action,
+          value: pct,
+          leg_id: legId,
+          trading_symbol: leg?.trading_symbol,
+          side: leg?.config?.transaction,
+          option_type: leg?.config?.option_type,
+          strike: leg?.resolved_strike ?? leg?.config?.strike,
+          open_qty: leg?.filled_qty,
+        },
+      }
     );
+  };
 
   const submitAddLeg = () => {
     const leg = {
@@ -81,7 +117,16 @@ export default function RunningAdjust({
     };
     act(
       () => api.addPortfolioLeg(selectedId, leg, enterNow && running, confirm),
-      `Added leg · ${leg.transaction} ${leg.option_type}`
+      `Added leg · ${leg.transaction} ${leg.option_type}`,
+      {
+        kind: "adjust",
+        details: {
+          ...portfolioCtx(),
+          action: "add_leg",
+          enter_now: enterNow && running,
+          new_leg: leg,
+        },
+      }
     ).then(() => setAddLeg(blankAddLeg()));
   };
 
@@ -104,7 +149,11 @@ export default function RunningAdjust({
           onClick={() =>
             act(
               () => api.reexecute(selectedId, confirm),
-              isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)"
+              isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)",
+              {
+                kind: "execute",
+                details: { ...portfolioCtx(), action: "reexecute", live: !!isLive },
+              }
             )
           }
         >
@@ -116,7 +165,10 @@ export default function RunningAdjust({
           disabled={busy}
           title="Save Adjust — commit the adjusted quantities into this portfolio so Target/SL work on the new values (auto-runs after every adjust too)"
           onClick={() =>
-            act(() => api.syncQty(selectedId), "Adjusted qty saved — Tgt/SL on new values")
+            act(() => api.syncQty(selectedId), "Adjusted qty saved — Tgt/SL on new values", {
+              kind: "adjust",
+              details: { ...portfolioCtx(), action: "sync_qty" },
+            })
           }
         >
           Save Adjust
@@ -136,7 +188,11 @@ export default function RunningAdjust({
                     value: pct,
                     action: "entry",
                   }),
-                `Add qty ${pct}`
+                `Add qty ${pct}`,
+                {
+                  kind: "adjust",
+                  details: { ...portfolioCtx(), action: "entry", value: pct, scope: "all_legs" },
+                }
               )
             }
           >
@@ -157,7 +213,11 @@ export default function RunningAdjust({
                     value: pct,
                     action: "exit",
                   }),
-                `Exit qty ${pct}`
+                `Exit qty ${pct}`,
+                {
+                  kind: "adjust",
+                  details: { ...portfolioCtx(), action: "exit", value: pct, scope: "all_legs" },
+                }
               )
             }
           >
@@ -183,7 +243,16 @@ export default function RunningAdjust({
                   value: customQty,
                   action: "entry",
                 }),
-              `Add ${customQty}`
+              `Add ${customQty}`,
+              {
+                kind: "adjust",
+                details: {
+                  ...portfolioCtx(),
+                  action: "entry",
+                  value: customQty,
+                  scope: "all_legs",
+                },
+              }
             )
           }
         >
@@ -201,7 +270,16 @@ export default function RunningAdjust({
                   value: customQty,
                   action: "exit",
                 }),
-              `Exit ${customQty}`
+              `Exit ${customQty}`,
+              {
+                kind: "adjust",
+                details: {
+                  ...portfolioCtx(),
+                  action: "exit",
+                  value: customQty,
+                  scope: "all_legs",
+                },
+              }
             )
           }
         >
@@ -288,7 +366,20 @@ export default function RunningAdjust({
                       onClick={() =>
                         act(
                           () => api.deletePortfolioLeg(selectedId, id, true, confirm),
-                          `Deleted leg ${id}`
+                          `Deleted leg ${id}`,
+                          {
+                            kind: "adjust",
+                            details: {
+                              ...portfolioCtx(),
+                              action: "delete_leg",
+                              leg_id: id,
+                              trading_symbol: l.trading_symbol,
+                              side: l.config?.transaction,
+                              option_type: l.config?.option_type,
+                              strike: l.resolved_strike ?? l.config?.strike,
+                              open_qty: l.filled_qty,
+                            },
+                          }
                         )
                       }
                     >

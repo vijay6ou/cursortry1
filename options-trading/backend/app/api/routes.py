@@ -92,7 +92,19 @@ def set_trading_mode(req: ModeRequest):
     # Mode switch alone does not rotate tokens — UI "Go LIVE + Login" calls /login next.
     # Avoid double-login races that invalidate the session mid-feed.
     runtime.ensure_started(do_login=False)
-    return {"ok": True, "trading_mode": mode, **broker_status()}
+    status = broker_status()
+    try:
+        from app.engine.activity import record_event
+
+        record_event(
+            level="ok",
+            kind="mode",
+            text=f"Trading mode → {mode}",
+            details={"mode": mode, "broker": status},
+        )
+    except Exception:
+        pass
+    return {"ok": True, "trading_mode": mode, **status}
 
 
 @router.post("/broker/login")
@@ -709,6 +721,83 @@ def pnl_today():
 
     day = now_ist().strftime("%Y-%m-%d")
     return {"date": day, "samples": load_pnl_ticks(day)}
+
+
+class ActivityEntry(BaseModel):
+    id: Optional[str] = None
+    ts: Optional[str] = None
+    ts_ms: Optional[int] = None
+    level: str = "info"
+    kind: str = "event"
+    text: str = ""
+    details: dict = {}
+
+
+class ActivityBatch(BaseModel):
+    entries: list[ActivityEntry] = []
+
+
+@router.get("/activity/today")
+def activity_today(limit: int = 5000):
+    """Server-recorded activity log for today's IST session (complete event history)."""
+    from app.engine.market_clock import now_ist
+    from app.storage.activity_store import load_activity
+
+    day = now_ist().strftime("%Y-%m-%d")
+    lim = max(1, min(int(limit or 5000), 20000))
+    return {"date": day, "entries": load_activity(day, limit=lim)}
+
+
+@router.post("/activity")
+def post_activity(entry: ActivityEntry):
+    """Append one client-side activity event (punches, adjusts, mode, etc.)."""
+    from app.engine.activity import record_event
+
+    saved = record_event(
+        level=entry.level,
+        kind=entry.kind,
+        text=entry.text,
+        details=entry.details or {},
+        entry_id=entry.id,
+        ts=entry.ts,
+        ts_ms=entry.ts_ms,
+    )
+    return {"ok": True, "entry": saved}
+
+
+@router.post("/activity/batch")
+def post_activity_batch(body: ActivityBatch):
+    """Append many client activity events (hydrate / catch-up)."""
+    from app.engine.market_clock import now_ist
+    from app.storage.activity_store import append_activity_many
+
+    day = now_ist().strftime("%Y-%m-%d")
+    raw = [
+        {
+            "id": e.id,
+            "ts": e.ts,
+            "ts_ms": e.ts_ms,
+            "level": e.level,
+            "kind": e.kind,
+            "text": e.text,
+            "details": e.details or {},
+            "source": "client",
+        }
+        for e in (body.entries or [])
+    ]
+    saved = append_activity_many(day, raw)
+    return {"ok": True, "count": len(saved), "date": day}
+
+
+@router.delete("/activity/today")
+def clear_activity_today():
+    """Clear today's activity file (Activity tab Clear)."""
+    from app.engine.market_clock import now_ist
+    from app.storage.activity_store import clear_activity
+
+    day = now_ist().strftime("%Y-%m-%d")
+    n = clear_activity(day)
+    return {"ok": True, "cleared": n, "date": day}
 
 
 class AddLegBody(BaseModel):

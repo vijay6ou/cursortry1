@@ -960,6 +960,11 @@ th.sorted {
 .activity-empty {
   padding: 12px 4px;
 }
+.activity-more {
+  margin-top: 6px;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+}
 
 .pnl-chart-wrap {
   width: 100%;

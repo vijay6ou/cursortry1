@@ -56,7 +56,16 @@ export function PortfoliosPanel({
           name: cloneName || undefined,
           apply_group_defaults: true,
         }),
-      `Cloned → ${cloneSymbol}`
+      `Cloned → ${cloneSymbol}`,
+      {
+        kind: "portfolio",
+        details: {
+          action: "clone",
+          portfolio_id: cloneFor,
+          symbol: cloneSymbol,
+          name: cloneName || undefined,
+        },
+      }
     );
     setCloneFor(null);
   };
@@ -158,7 +167,16 @@ export function PortfoliosPanel({
                               isLive
                                 ? api.executeLive(p._id, livePhrase)
                                 : api.execute(p._id, livePhrase),
-                            isLive ? `LIVE · ${p._name}` : `Executed · ${p._name}`
+                            isLive ? `LIVE · ${p._name}` : `Executed · ${p._name}`,
+                            {
+                              kind: "execute",
+                              details: {
+                                portfolio_id: p._id,
+                                portfolio_name: p._name,
+                                symbol: p._symbol,
+                                live: !!isLive,
+                              },
+                            }
                           );
                         }}
                       >
@@ -170,7 +188,16 @@ export function PortfoliosPanel({
                         onClick={() =>
                           act(
                             () => api.reexecute(p._id, isLive ? livePhrase : undefined),
-                            `Re-exec (fresh copy) · ${p._name}`
+                            `Re-exec (fresh copy) · ${p._name}`,
+                            {
+                              kind: "execute",
+                              details: {
+                                portfolio_id: p._id,
+                                portfolio_name: p._name,
+                                symbol: p._symbol,
+                                action: "reexecute",
+                              },
+                            }
                           )
                         }
                       >
@@ -194,13 +221,33 @@ export function PortfoliosPanel({
                       </button>
                       <button
                         className="btn btn-danger"
-                        onClick={() => act(() => api.squareOff(p._id), "SqOff")}
+                        onClick={() =>
+                          act(() => api.squareOff(p._id), "SqOff", {
+                            kind: "sqoff",
+                            details: {
+                              portfolio_id: p._id,
+                              portfolio_name: p._name,
+                              symbol: p._symbol,
+                              action: "squareoff",
+                            },
+                          })
+                        }
                       >
                         SqOff
                       </button>
                       <button
                         className="btn btn-ghost"
-                        onClick={() => act(() => api.deletePortfolio(p._id), "Deleted")}
+                        onClick={() =>
+                          act(() => api.deletePortfolio(p._id), "Deleted", {
+                            kind: "portfolio",
+                            details: {
+                              portfolio_id: p._id,
+                              portfolio_name: p._name,
+                              symbol: p._symbol,
+                              action: "delete",
+                            },
+                          })
+                        }
                       >
                         Del
                       </button>
@@ -318,10 +365,46 @@ export function OrdersPanel({ orders, fmt, act, api }) {
                   </td>
                   <td>
                     <div className="actions-row">
-                      <button className="btn" onClick={() => act(() => api.cancelOrder(o.id), "Cancelled")}>
+                      <button
+                        className="btn"
+                        onClick={() =>
+                          act(() => api.cancelOrder(o.id), "Cancelled", {
+                            kind: "order",
+                            details: {
+                              action: "cancel",
+                              order_id: o.id,
+                              trading_symbol: o.trading_symbol,
+                              transaction: o.transaction,
+                              qty: o.qty,
+                              filled_qty: o.filled_qty,
+                              status: o.status,
+                              avg_price: o.avg_price,
+                              portfolio_name: o.portfolio_name,
+                              portfolio_id: o.portfolio_id,
+                            },
+                          })
+                        }
+                      >
                         Cancel
                       </button>
-                      <button className="btn" onClick={() => act(() => api.orderMarket(o.id), "To market")}>
+                      <button
+                        className="btn"
+                        onClick={() =>
+                          act(() => api.orderMarket(o.id), "To market", {
+                            kind: "order",
+                            details: {
+                              action: "to_market",
+                              order_id: o.id,
+                              trading_symbol: o.trading_symbol,
+                              transaction: o.transaction,
+                              qty: o.qty,
+                              filled_qty: o.filled_qty,
+                              status: o.status,
+                              portfolio_name: o.portfolio_name,
+                            },
+                          })
+                        }
+                      >
                         Mkt
                       </button>
                     </div>

@@ -147,6 +147,16 @@ export const api = {
   portfolioStorage: () => req("/api/portfolios/_meta/storage"),
   syncQty: (id) => req(`/api/portfolios/${id}/sync-qty`, { method: "POST" }),
   pnlToday: () => req("/api/pnl/today"),
+  activityToday: (limit = 5000) =>
+    req(`/api/activity/today?limit=${encodeURIComponent(limit)}`),
+  postActivity: (entry) =>
+    req("/api/activity", { method: "POST", body: JSON.stringify(entry) }),
+  postActivityBatch: (entries) =>
+    req("/api/activity/batch", {
+      method: "POST",
+      body: JSON.stringify({ entries }),
+    }),
+  clearActivityToday: () => req("/api/activity/today", { method: "DELETE" }),
   orders: (pid) =>
     req(`/api/orders${pid ? `?portfolio_id=${pid}` : ""}`),
   cancelOrder: (id) => req(`/api/orders/${id}/cancel`, { method: "POST" }),

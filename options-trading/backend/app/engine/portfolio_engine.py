@@ -161,6 +161,8 @@ class PortfolioEngine:
         }
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        # book signatures for minute/tiny change activity (fills/status/lots)
+        self._book_sigs: dict[str, tuple] = {}
         self._sim_clock: Optional[datetime] = None  # None = use wall clock
         self._use_sim_clock = False
 
@@ -263,6 +265,12 @@ class PortfolioEngine:
                     self._restore_fixups(rt)
                     self.portfolios[rt.config.id] = rt
                     self._refresh_values(rt)
+                    try:
+                        from app.engine.activity import book_signature
+
+                        self._book_sigs[rt.config.id] = book_signature(rt)
+                    except Exception:
+                        pass
                     n += 1
             logger.info("Loaded %s portfolios from %s", n, portfolios_path())
             return n
@@ -305,6 +313,50 @@ class PortfolioEngine:
                 changed = True
         return changed
 
+    def _note(
+        self,
+        rt: PortfolioRuntime,
+        text: str,
+        *,
+        level: str = "info",
+        kind: str = "engine",
+        extra: Optional[dict] = None,
+    ) -> None:
+        """Append portfolio message AND persist a full activity event (complete info)."""
+        msg = str(text)
+        rt.messages = (list(rt.messages or []) + [msg])[-30:]
+        try:
+            from app.engine.activity import record_portfolio_event
+
+            # Errors get err level when the message looks like a failure
+            lvl = level
+            if level == "info" and msg.lower().startswith("error"):
+                lvl = "err"
+            record_portfolio_event(rt, msg, level=lvl, kind=kind, extra=extra)
+        except Exception as exc:
+            logger.debug("activity note failed: %s", exc)
+
+    def _watch_book_changes(self, rt: PortfolioRuntime) -> None:
+        """Log every tiny book change (status/fill/lots/avg) with complete leg detail."""
+        try:
+            from app.engine.activity import book_signature, record_portfolio_event
+
+            pid = rt.config.id
+            sig = book_signature(rt)
+            prev = self._book_sigs.get(pid)
+            self._book_sigs[pid] = sig
+            if prev is None or prev == sig:
+                return
+            record_portfolio_event(
+                rt,
+                f"Book change · {rt.config.name} · {rt.status.value if hasattr(rt.status, 'value') else rt.status}",
+                level="ok",
+                kind="book",
+                extra={"change": "book_delta", "prev_status": prev[0] if prev else None},
+            )
+        except Exception as exc:
+            logger.debug("book watch failed: %s", exc)
+
     def _restore_fixups(self, rt: PortfolioRuntime) -> None:
         """Post-restore sanity: expired contracts closed, running books resume."""
         rt.messages = list(rt.messages or [])[-30:]
@@ -320,7 +372,7 @@ class PortfolioEngine:
                 # intact, so Tgt/SL exit criteria keep working.
                 if rt.status == PortfolioStatus.EXECUTING:
                     rt.status = PortfolioStatus.ACTIVE
-                rt.messages.append(
+                self._note(rt, 
                     "Restored after restart — monitoring resumed, PnL & exits intact"
                 )
             else:
@@ -330,7 +382,7 @@ class PortfolioEngine:
                     else PortfolioStatus.DISABLED
                 )
                 rt.completed_at = rt.completed_at or self.now()
-                rt.messages.append(
+                self._note(rt, 
                     "Restored after restart — no open contracts (expired or closed)"
                 )
         elif rt.status == PortfolioStatus.WAITING_REENTRY:
@@ -691,7 +743,7 @@ class PortfolioEngine:
         if cfg.entry.execution_mode == PortfolioExecutionMode.MANUAL:
             return self.execute(pid, manual=True)
         rt.status = PortfolioStatus.MONITORING
-        rt.messages.append(f"Monitoring for {cfg.entry.execution_mode.value}")
+        self._note(rt, f"Monitoring for {cfg.entry.execution_mode.value}")
         return rt
 
     def disable(self, pid: str) -> PortfolioRuntime:
@@ -709,14 +761,14 @@ class PortfolioEngine:
             now = self.now()
             # Manual/API Execute always allowed (testing); scheduled runs respect run_on_days
             if not manual and not self._day_allowed(rt.config, now):
-                rt.messages.append("Not scheduled to run today")
+                self._note(rt, "Not scheduled to run today")
                 rt.status = PortfolioStatus.FAILED
                 self.persist()
                 return rt
 
             if not self._check_gap_conditions(rt):
                 rt.status = PortfolioStatus.FAILED
-                rt.messages.append("Gap / day-open conditions failed")
+                self._note(rt, "Gap / day-open conditions failed")
                 self.persist()
                 return rt
 
@@ -728,7 +780,7 @@ class PortfolioEngine:
 
             if not self._premium_gap_ok(rt):
                 rt.status = PortfolioStatus.MONITORING
-                rt.messages.append("Premium gap condition not met — monitoring")
+                self._note(rt, "Premium gap condition not met — monitoring")
                 self.persist()
                 return rt
 
@@ -737,7 +789,7 @@ class PortfolioEngine:
                 self._setup_combined_wt(rt)
                 if getattr(rt, "_combined_wt", None) is not None:
                     rt.status = PortfolioStatus.MONITORING
-                    rt.messages.append(
+                    self._note(rt, 
                         f"Combined W&T armed @ {rt._combined_wt} — waiting before entry"
                     )
                     self.persist()
@@ -747,7 +799,7 @@ class PortfolioEngine:
             if rt.config.range_breakout.enabled:
                 self._setup_range_breakout(rt)
                 rt.status = PortfolioStatus.MONITORING
-                rt.messages.append("Range breakout armed")
+                self._note(rt, "Range breakout armed")
                 self.persist()
                 return rt
 
@@ -766,7 +818,7 @@ class PortfolioEngine:
         rt = self._require(pid)
         rt.status = PortfolioStatus.COMPLETED
         rt.completed_at = self.now()
-        rt.messages.append("Marked completed — monitoring stopped")
+        self._note(rt, "Marked completed — monitoring stopped")
         self.persist()
         return rt
 
@@ -782,7 +834,7 @@ class PortfolioEngine:
         ]
         self.portfolios[pid] = new_rt
         self._refresh_values(new_rt)
-        new_rt.messages.append("Portfolio reset")
+        self._note(new_rt, "Portfolio reset")
         self.persist()
         return new_rt
 
@@ -868,7 +920,7 @@ class PortfolioEngine:
         ):
             rt.entry_combined_premium = round(entry_cp, 2)
         if changed:
-            rt.messages.append("Adjusted qty saved: " + ", ".join(changed))
+            self._note(rt, "Adjusted qty saved: " + ", ".join(changed))
         self._refresh_values(rt)
 
     def sync_adjusted_qty(self, pid: str) -> PortfolioRuntime:
@@ -928,7 +980,7 @@ class PortfolioEngine:
             ):
                 self._resolve_leg_strike(rt, leg)
                 self._enter_leg(rt, leg)
-            rt.messages.append(f"Added leg {new_id} {leg_cfg.transaction.value} {leg_cfg.option_type.value}")
+            self._note(rt, f"Added leg {new_id} {leg_cfg.transaction.value} {leg_cfg.option_type.value}")
             self._sync_lots_to_filled(rt)
             self.persist()
             return rt
@@ -945,7 +997,7 @@ class PortfolioEngine:
             rt.legs = [l for l in rt.legs if l.config.id != leg_id]
             rt.config.legs = [c for c in rt.config.legs if c.id != leg_id]
             # re-number kept for display stability — keep original ids
-            rt.messages.append(f"Deleted leg {leg_id}")
+            self._note(rt, f"Deleted leg {leg_id}")
             self._sync_lots_to_filled(rt)
             self.persist()
             return rt
@@ -978,9 +1030,10 @@ class PortfolioEngine:
                     for rt in list(self.portfolios.values()):
                         try:
                             self._tick_portfolio(rt)
+                            self._watch_book_changes(rt)
                         except Exception as exc:
                             logger.exception("tick error %s: %s", rt.config.id, exc)
-                            rt.messages.append(f"Error: {exc}")
+                            self._note(rt, f"Error: {exc}", level="err")
                     self._tick_strategy_limits()
                     self._tick_user_limits()
                     self._tick_day_rollover()
@@ -1018,7 +1071,7 @@ class PortfolioEngine:
             ):
                 rt.status = PortfolioStatus.COMPLETED
                 rt.completed_at = self.now()
-                rt.messages.append("Day rollover — all contracts expired, book closed")
+                self._note(rt, "Day rollover — all contracts expired, book closed")
 
     _PNL_SESSION_START = dtime(9, 15)
     _PNL_SESSION_END = dtime(15, 40)
@@ -1121,7 +1174,7 @@ class PortfolioEngine:
                 else:
                     rt.status = PortfolioStatus.COMPLETED
                     rt.completed_at = now
-                    rt.messages.append("Portfolio completed")
+                    self._note(rt, "Portfolio completed")
 
     def _tick_monitoring_entry(self, rt: PortfolioRuntime, now: datetime) -> None:
         cfg = rt.config
@@ -1137,13 +1190,13 @@ class PortfolioEngine:
             return
         if cfg.end_time and t > cfg.end_time:
             rt.status = PortfolioStatus.FAILED
-            rt.messages.append("End time reached without entry")
+            self._note(rt, "End time reached without entry")
             return
 
         # Combined Wait & Trade — exclusive gate while armed
         if getattr(rt, "_combined_wt", None) is not None and cfg.extra.combined_wait_and_trade:
             if self._combined_wt_ready(rt):
-                rt.messages.append(f"Combined W&T hit @ {rt._combined_wt}")
+                self._note(rt, f"Combined W&T hit @ {rt._combined_wt}")
                 rt._combined_wt = None  # type: ignore
                 self._place_entry_legs(rt)
             return
@@ -1276,7 +1329,7 @@ class PortfolioEngine:
                     for p in placed:
                         self._exit_leg(rt, p, reason="LegFailRollback")
                     rt.status = PortfolioStatus.FAILED
-                    rt.messages.append("Leg failed — exited placed legs")
+                    self._note(rt, "Leg failed — exited placed legs")
                     return
                 # KeepPlacedLegs — continue
 
@@ -1291,10 +1344,10 @@ class PortfolioEngine:
         if active:
             rt.status = PortfolioStatus.ACTIVE
             rt.entry_combined_premium = rt.value_per_lot
-            rt.messages.append("Portfolio active")
+            self._note(rt, "Portfolio active")
         elif not failed:
             rt.status = PortfolioStatus.ACTIVE
-            rt.messages.append("Entry submitted")
+            self._note(rt, "Entry submitted")
 
     def _enter_leg(
         self,
@@ -1573,7 +1626,7 @@ class PortfolioEngine:
 
         rt.status = PortfolioStatus.SQUARED_OFF
         rt.completed_at = self.now()
-        rt.messages.append(f"Squared off: {reason}")
+        self._note(rt, f"Squared off: {reason}")
 
     # ------------------------------------------------------------------ strikes
     def _resolve_strikes(self, rt: PortfolioRuntime) -> None:
@@ -2198,7 +2251,7 @@ class PortfolioEngine:
         if pp.if_profit_reaches and pnl >= pp.if_profit_reaches and pp.lock_minimum_profit_at is not None:
             if rt.locked_profit is None:
                 rt.locked_profit = pp.lock_minimum_profit_at
-                rt.messages.append(f"Portfolio profit locked at {rt.locked_profit}")
+                self._note(rt, f"Portfolio profit locked at {rt.locked_profit}")
         # Only exit on lock once profit has been above the lock floor (avoid arm+fire same tick)
         if rt.locked_profit is not None and pnl < rt.locked_profit:
             peak = getattr(rt, "_profit_lock_peak", None)
@@ -2530,12 +2583,12 @@ class PortfolioEngine:
     def _reexecute_portfolio(self, rt: PortfolioRuntime, reason: str, at_entry_price: bool = False) -> None:
         cfg = rt.config
         if cfg.other.reexecute_count and rt.reexecute_count >= cfg.other.reexecute_count:
-            rt.messages.append("ReExecute count exceeded")
+            self._note(rt, "ReExecute count exceeded")
             return
         if rt.last_execution_time:
             elapsed = (self.now() - rt.last_execution_time).total_seconds()
             if elapsed < cfg.other.portfolio_reexec_safety_seconds:
-                rt.messages.append("ReExecute blocked by safety seconds")
+                self._note(rt, "ReExecute blocked by safety seconds")
                 return
 
         delay = cfg.other.execute_portfolio_delay_seconds
@@ -2556,10 +2609,10 @@ class PortfolioEngine:
             new_rt.config.entry.execution_mode = PortfolioExecutionMode.COMBINED_PREMIUM
             new_rt.config.entry.entry_price = rt.entry_combined_premium
             new_rt.status = PortfolioStatus.MONITORING
-            new_rt.messages.append(f"ReExec at entry price {rt.entry_combined_premium} ({reason})")
+            self._note(new_rt, f"ReExec at entry price {rt.entry_combined_premium} ({reason})")
         else:
             self.execute(new_rt.config.id, manual=True)
-            new_rt.messages.append(f"ReExecuted from {cfg.name} ({reason})")
+            self._note(new_rt, f"ReExecuted from {cfg.name} ({reason})")
 
     def _clone_leg(self, rt: PortfolioRuntime, leg: LegRuntime, same_strike: bool = False) -> LegRuntime:
         new_id = max((l.config.id for l in rt.legs), default=0) + 1
@@ -2874,7 +2927,7 @@ class PortfolioEngine:
                     best = (strike, tsym)
             if not best:
                 if dh.unsatisfied_action == "StopPortfolio":
-                    rt.messages.append("Hedge not found — stopping")
+                    self._note(rt, "Hedge not found — stopping")
                     self._square_off_portfolio(rt, "HedgeFail")
                     return
                 continue

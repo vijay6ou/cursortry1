@@ -12,6 +12,7 @@ import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/Filterable
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
 const ACTIVITY_KEY = "apex_fo_activity";
+const ACTIVITY_CAP = 5000;
 const TAB_KEY = "apex_fo_tab";
 const DRAFT_KEY = "apex_fo_builder_draft";
 const SELECTED_KEY = "apex_fo_selected_pid";
@@ -19,10 +20,145 @@ const SELECTED_KEY = "apex_fo_selected_pid";
 function loadActivity() {
   try {
     const a = JSON.parse(localStorage.getItem(ACTIVITY_KEY) || "[]");
-    return Array.isArray(a) ? a.slice(0, 400) : [];
+    return Array.isArray(a) ? a.slice(0, ACTIVITY_CAP) : [];
   } catch {
     return [];
   }
+}
+
+/** Deep-ish clone that drops huge/circular junk for activity details. */
+function sanitizeDetails(details, depth = 0) {
+  if (details == null) return {};
+  if (depth > 6) return String(details);
+  if (Array.isArray(details)) {
+    return details.slice(0, 80).map((x) => sanitizeDetails(x, depth + 1));
+  }
+  if (typeof details !== "object") return details;
+  const out = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (v == null || v === "") continue;
+    if (typeof v === "function") continue;
+    try {
+      out[k] = sanitizeDetails(v, depth + 1);
+    } catch {
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+function legDetailFromRuntime(leg) {
+  const cfg = leg?.config || {};
+  return {
+    leg_id: cfg.id ?? leg?.leg_id,
+    transaction: cfg.transaction ?? leg?.transaction,
+    option_type: cfg.option_type ?? leg?.option_type,
+    strike: leg?.resolved_strike ?? cfg.strike ?? cfg.relative_strike,
+    expiry: cfg.expiry,
+    trading_symbol: leg?.trading_symbol || cfg.trading_symbol,
+    lots: cfg.lots,
+    product: cfg.product,
+    status: leg?.status,
+    filled_qty: leg?.filled_qty,
+    qty: leg?.filled_qty ?? leg?.qty,
+    avg_entry_price: leg?.avg_entry_price,
+    avg_exit_price: leg?.avg_exit_price,
+    avg_price: leg?.avg_entry_price ?? leg?.avg_price,
+    ltp: leg?.ltp,
+    pnl: leg?.pnl,
+    unrealized_pnl: leg?.unrealized_pnl,
+    realized_pnl: leg?.realized_pnl,
+    entry_order_id: leg?.entry_order_id,
+    exit_order_id: leg?.exit_order_id,
+    message: leg?.message,
+    notes: Array.isArray(leg?.notes) ? leg.notes.slice(-5) : undefined,
+  };
+}
+
+/** Pull complete info from any API response into activity details. */
+function extractActionDetails(res) {
+  if (res == null) return {};
+  if (typeof res !== "object") return { result: String(res) };
+  const d = {};
+  if (res.config) {
+    d.portfolio_id = res.config.id;
+    d.portfolio_name = res.config.name;
+    d.symbol = res.config.symbol;
+    d.exchange = res.config.exchange;
+    d.strategy_tag = res.config.strategy_tag;
+    d.default_lots = res.config.default_lots;
+  }
+  if (res.status != null) d.status = res.status;
+  if (res.pnl != null) d.pnl = res.pnl;
+  if (res.value_per_lot != null) d.value_per_lot = res.value_per_lot;
+  if (res.value_all_lots != null) d.value_all_lots = res.value_all_lots;
+  if (res.entry_combined_premium != null) d.entry_combined_premium = res.entry_combined_premium;
+  if (Array.isArray(res.legs)) d.legs = res.legs.map(legDetailFromRuntime);
+  if (Array.isArray(res.orders)) d.orders = res.orders;
+  if (res.order) d.order = res.order;
+  if (res.action) d.action = res.action;
+  if (res.qty != null) d.qty = res.qty;
+  if (res.lot_size != null) d.lot_size = res.lot_size;
+  if (res.side) d.side = res.side;
+  if (res.rolled_to) d.rolled_to = res.rolled_to;
+  if (res.roll_mode) d.roll_mode = res.roll_mode;
+  if (res.plan) d.plan = res.plan;
+  if (res.slices) d.slices = res.slices;
+  if (res.exit) d.exit = res.exit;
+  if (res.entry) d.entry = res.entry;
+  if (res.message) d.message = res.message;
+  if (res.ok != null) d.ok = res.ok;
+  if (res.trading_mode) d.mode = res.trading_mode;
+  if (Array.isArray(res.messages)) d.messages_tail = res.messages.slice(-8);
+  if (res.count != null) d.count = res.count;
+  // Keep a compact leftover dump for anything unknown
+  const known = new Set([
+    "config",
+    "legs",
+    "orders",
+    "order",
+    "messages",
+    "status",
+    "pnl",
+    "value_per_lot",
+    "value_all_lots",
+    "entry_combined_premium",
+    "action",
+    "qty",
+    "lot_size",
+    "side",
+    "rolled_to",
+    "roll_mode",
+    "plan",
+    "slices",
+    "exit",
+    "entry",
+    "message",
+    "ok",
+    "trading_mode",
+    "count",
+    "data",
+    "status",
+  ]);
+  for (const [k, v] of Object.entries(res)) {
+    if (known.has(k) || v == null) continue;
+    if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 12) continue;
+    if (d[k] == null) d[k] = v;
+  }
+  return d;
+}
+
+function mergeActivity(local, server) {
+  const seen = new Set();
+  const out = [];
+  for (const e of [...(local || []), ...(server || [])]) {
+    const id = String(e?.id || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(e);
+  }
+  out.sort((a, b) => (Number(b.ts_ms) || 0) - (Number(a.ts_ms) || 0));
+  return out.slice(0, ACTIVITY_CAP);
 }
 
 function loadDraftConfig() {
@@ -55,6 +191,9 @@ function mergePnlSamples(a, b) {
 function fmtLogTs(d = new Date()) {
   return new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
@@ -301,7 +440,7 @@ export default function App({ onLock }) {
   }, [tab]);
   useEffect(() => {
     try {
-      localStorage.setItem(ACTIVITY_KEY, JSON.stringify(activityLog.slice(0, 400)));
+      localStorage.setItem(ACTIVITY_KEY, JSON.stringify(activityLog.slice(0, ACTIVITY_CAP)));
     } catch {}
   }, [activityLog]);
   useEffect(() => {
@@ -330,22 +469,27 @@ export default function App({ onLock }) {
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       ts: fmtLogTs(),
+      ts_ms: Date.now(),
       level: level || "info",
       kind,
       text: String(text || ""),
-      details: details || {},
+      details: sanitizeDetails(details || {}),
+      source: "client",
     };
-    setActivityLog((prev) => [entry, ...prev].slice(0, 400));
+    setActivityLog((prev) => [entry, ...prev].slice(0, ACTIVITY_CAP));
+    // Server memory — survives refresh / deploy / other devices
+    api.postActivity(entry).catch(() => {});
+    return entry;
   }, []);
 
-  const flash = (text, isErr = false) => {
+  const flash = (text, isErr = false, details = {}, kind = "flash") => {
     if (isErr) {
-      pushFailToast(text);
+      pushFailToast(text, details);
       return;
     }
     setMsg(text);
     setErr(null);
-    if (text) logEvent("ok", text, {}, "flash");
+    if (text) logEvent("ok", text, details || {}, kind);
     setTimeout(() => {
       setMsg(null);
       setErr(null);
@@ -715,10 +859,37 @@ export default function App({ onLock }) {
         rt = await api.createPortfolio(payload);
         setSelectedId(rt.config.id);
       }
-      flash(`Saved ${rt.config.name}`);
+      flash(
+        `Saved ${rt.config.name}`,
+        false,
+        {
+          portfolio_id: rt.config.id,
+          portfolio_name: rt.config.name,
+          symbol: rt.config.symbol,
+          exchange: rt.config.exchange,
+          expiry: rt.config.expiry,
+          default_lots: rt.config.default_lots,
+          strategy_tag: rt.config.strategy_tag,
+          status: rt.status,
+          legs: (rt.legs || []).map(legDetailFromRuntime),
+          leg_count: (rt.config.legs || []).length,
+          config_legs: (rt.config.legs || []).map((l) => ({
+            id: l.id,
+            transaction: l.transaction,
+            option_type: l.option_type,
+            strike: l.strike ?? l.relative_strike,
+            lots: l.lots,
+            idle: l.idle,
+            target_value: l.target_value,
+            sl_value: l.sl_value,
+          })),
+          net_pnl: totalPnl,
+        },
+        "save"
+      );
       await refresh();
     } catch (e) {
-      flash(e.message || String(e), true);
+      flash(e.message || String(e), true, { error: String(e.message || e) });
     } finally {
       setBusy(false);
     }
@@ -728,10 +899,31 @@ export default function App({ onLock }) {
     setSelectedId(p.config.id);
     setConfig(structuredClone(p.config));
     setTab("builder");
+    logEvent(
+      "info",
+      `Loaded portfolio · ${p.config?.name || p.config?.id}`,
+      {
+        portfolio_id: p.config?.id,
+        portfolio_name: p.config?.name,
+        symbol: p.config?.symbol,
+        status: p.status,
+        legs: (p.legs || []).map(legDetailFromRuntime),
+        pnl: p.pnl,
+        net_pnl: totalPnl,
+      },
+      "builder"
+    );
   };
 
-  const act = (fn, okMsg, { block = false } = {}) => {
-    if (okMsg) logEvent("info", `→ ${okMsg}`);
+  const act = (fn, okMsg, opts = {}) => {
+    const { block = false, kind = "event", details = {} } = opts || {};
+    const base = sanitizeDetails({
+      ...details,
+      net_pnl: totalPnl,
+      mode: broker?.trading_mode,
+      selected_id: selectedId,
+    });
+    if (okMsg) logEvent("info", `→ ${okMsg}`, { ...base, phase: "start" }, kind);
     if (block) setBusy(true);
     return Promise.resolve()
       .then(() => fn())
@@ -739,7 +931,18 @@ export default function App({ onLock }) {
         if (okMsg) {
           setMsg(okMsg);
           setErr(null);
-          logEvent("ok", okMsg);
+          const extracted = extractActionDetails(res);
+          logEvent(
+            "ok",
+            okMsg,
+            {
+              ...base,
+              ...extracted,
+              phase: "done",
+              net_pnl: totalPnl,
+            },
+            kind
+          );
           setTimeout(() => {
             setMsg((m) => (m === okMsg ? null : m));
           }, 2200);
@@ -749,7 +952,11 @@ export default function App({ onLock }) {
         return res;
       })
       .catch((e) => {
-        pushFailToast(e.message || String(e));
+        pushFailToast(e.message || String(e), {
+          ...base,
+          error: String(e.message || e),
+          phase: "error",
+        });
       })
       .finally(() => {
         if (block) setBusy(false);
@@ -758,10 +965,13 @@ export default function App({ onLock }) {
 
   const executePortfolio = (id, name = id) => {
     const live = !!broker?.is_live;
-    logEvent("info", `→ Execute ${name}${live ? " LIVE" : ""}`);
     return act(
       () => (live ? api.executeLive(id, LIVE_PHRASE) : api.execute(id, LIVE_PHRASE)),
-      live ? `LIVE execute · ${name}` : `Executed · ${name}`
+      live ? `LIVE execute · ${name}` : `Executed · ${name}`,
+      {
+        kind: "execute",
+        details: { portfolio_id: id, portfolio_name: name, live },
+      }
     );
   };
 
@@ -820,11 +1030,33 @@ export default function App({ onLock }) {
     }
   }, []);
 
+  // Hydrate Activity from server (engine book changes + client punches)
+  const hydrateActivity = useCallback(async () => {
+    try {
+      const r = await api.activityToday(ACTIVITY_CAP);
+      const server = Array.isArray(r?.entries) ? r.entries : [];
+      if (!server.length) return;
+      setActivityLog((prev) => {
+        const next = mergeActivity(prev, server);
+        try {
+          localStorage.setItem(ACTIVITY_KEY, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    } catch {
+      /* server activity optional until first deploy */
+    }
+  }, []);
+
   useEffect(() => {
     hydratePnl();
-    const id = setInterval(hydratePnl, 30000);
+    hydrateActivity();
+    const id = setInterval(() => {
+      hydratePnl();
+      hydrateActivity();
+    }, 15000);
     return () => clearInterval(id);
-  }, [hydratePnl]);
+  }, [hydratePnl, hydrateActivity]);
 
   const spotU = underlyings.find((u) => u.symbol === config.symbol);
   const valuePerLot = selected?.value_per_lot ?? null;
@@ -1028,41 +1260,60 @@ export default function App({ onLock }) {
           <button
             className="btn btn-warn"
             onClick={() =>
-              act(async () => {
-                await api.setMode("LIVE", LIVE_PHRASE);
-                const login = await api.brokerLogin();
-                const ex = await api.expiries(config.symbol || "NIFTY");
-                setExpiries(ex);
-                if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
-                const p = await api.brokerPing(true);
-                setConn(p);
-                await refresh();
-                return login;
-              }, "LIVE login + feed armed")
+              act(
+                async () => {
+                  await api.setMode("LIVE", LIVE_PHRASE);
+                  const login = await api.brokerLogin();
+                  const ex = await api.expiries(config.symbol || "NIFTY");
+                  setExpiries(ex);
+                  if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
+                  const p = await api.brokerPing(true);
+                  setConn(p);
+                  await refresh();
+                  return login;
+                },
+                "LIVE login + feed armed",
+                { kind: "mode", details: { mode: "LIVE", action: "login" } }
+              )
             }
           >
             Go LIVE + Login
           </button>
           <button
             className="btn"
-            onClick={() => act(() => api.setMode("SIM"), "Back to Simulator")}
+            onClick={() =>
+              act(() => api.setMode("SIM"), "Back to Simulator", {
+                kind: "mode",
+                details: { mode: "SIM" },
+              })
+            }
           >
             Use Simulator
           </button>
           <button
             className="btn"
             onClick={() =>
-              act(async () => {
-                const r = await api.sim({ paused: !simPaused });
-                setSimPaused(r.paused);
-              }, simPaused ? "Feed resumed" : "Feed paused")
+              act(
+                async () => {
+                  const r = await api.sim({ paused: !simPaused });
+                  setSimPaused(r.paused);
+                  return r;
+                },
+                simPaused ? "Feed resumed" : "Feed paused",
+                { kind: "feed", details: { paused: !simPaused } }
+              )
             }
           >
             {simPaused ? "Resume Feed" : "Pause Feed"}
           </button>
           <button
             className="btn btn-danger"
-            onClick={() => act(() => api.userSqOff("SIMULATOR"), "User square-off done")}
+            onClick={() =>
+              act(() => api.userSqOff("SIMULATOR"), "User square-off done", {
+                kind: "sqoff",
+                details: { user_id: "SIMULATOR" },
+              })
+            }
           >
             User SqOff
           </button>
@@ -1852,7 +2103,16 @@ export default function App({ onLock }) {
                       <button
                         className="btn"
                         disabled={busy}
-                        onClick={() => act(() => api.enable(selectedId), "Enabled / monitoring")}
+                        onClick={() =>
+                          act(() => api.enable(selectedId), "Enabled / monitoring", {
+                            kind: "portfolio",
+                            details: {
+                              portfolio_id: selectedId,
+                              portfolio_name: selected?.config?.name,
+                              action: "enable",
+                            },
+                          })
+                        }
                       >
                         Enable
                       </button>
@@ -1860,7 +2120,15 @@ export default function App({ onLock }) {
                         className="btn btn-danger"
                         disabled={busy}
                         onClick={() =>
-                          act(() => api.squareOff(selectedId), "Squared off")
+                          act(() => api.squareOff(selectedId), "Squared off", {
+                            kind: "sqoff",
+                            details: {
+                              portfolio_id: selectedId,
+                              portfolio_name: selected?.config?.name,
+                              action: "squareoff",
+                              legs: (selected?.legs || []).map(legDetailFromRuntime),
+                            },
+                          })
                         }
                       >
                         SqOff
@@ -1869,7 +2137,14 @@ export default function App({ onLock }) {
                         className="btn"
                         disabled={busy}
                         onClick={() =>
-                          act(() => api.complete(selectedId), "Marked completed")
+                          act(() => api.complete(selectedId), "Marked completed", {
+                            kind: "portfolio",
+                            details: {
+                              portfolio_id: selectedId,
+                              portfolio_name: selected?.config?.name,
+                              action: "complete",
+                            },
+                          })
                         }
                       >
                         Complete
@@ -1877,7 +2152,16 @@ export default function App({ onLock }) {
                       <button
                         className="btn"
                         disabled={busy}
-                        onClick={() => act(() => api.reset(selectedId), "Reset")}
+                        onClick={() =>
+                          act(() => api.reset(selectedId), "Reset", {
+                            kind: "portfolio",
+                            details: {
+                              portfolio_id: selectedId,
+                              portfolio_name: selected?.config?.name,
+                              action: "reset",
+                            },
+                          })
+                        }
                       >
                         Reset
                       </button>
@@ -1980,27 +2264,49 @@ export default function App({ onLock }) {
           onNotify={({ ok, text, res, legs }) => {
             const orders = res?.orders || [];
             const details = {
+              ...extractActionDetails(res),
               summary: text,
               net_pnl: totalPnl,
+              mode: broker?.trading_mode,
               lot_size: res?.lot_size,
-              count: res?.count,
-              legs: (legs || orders).map((o, i) => ({
+              count: res?.count ?? orders.length,
+              symbol: res?.symbol,
+              product: res?.product,
+              legs: (legs || orders).map((o) => ({
                 transaction: o.transaction,
                 option_type: o.option_type,
                 strike: o.strike,
+                expiry: o.expiry,
                 trading_symbol: o.trading_symbol,
                 lots: o.lots,
                 qty: o.qty ?? (o.lots && res?.lot_size ? o.lots * res.lot_size : undefined),
-                product: o.product,
+                product: o.product || res?.product,
                 status: o.status,
                 avg_price: o.avg_price,
                 filled_qty: o.filled_qty,
                 message: o.message,
                 order_id: o.id,
+                exchange_instrument_id: o.exchange_instrument_id,
+              })),
+              orders: orders.map((o) => ({
+                id: o.id,
+                transaction: o.transaction,
+                trading_symbol: o.trading_symbol,
+                qty: o.qty,
+                filled_qty: o.filled_qty,
+                status: o.status,
+                avg_price: o.avg_price,
+                message: o.message,
+                product: o.product,
               })),
             };
             if (ok) {
-              logEvent("ok", text || `Placed ${orders.length || res?.count || 0} leg(s)`, details, "chain");
+              logEvent(
+                "ok",
+                text || `Placed ${orders.length || res?.count || 0} leg(s)`,
+                details,
+                "chain"
+              );
               softBooks();
             } else {
               pushFailToast(text, details);
@@ -2023,7 +2329,13 @@ export default function App({ onLock }) {
           </div>
           <ActivityLog
             entries={activityLog}
-            onClear={() => setActivityLog([])}
+            onClear={() => {
+              setActivityLog([]);
+              try {
+                localStorage.removeItem(ACTIVITY_KEY);
+              } catch {}
+              api.clearActivityToday().catch(() => {});
+            }}
             fmt={fmt}
           />
         </div>
