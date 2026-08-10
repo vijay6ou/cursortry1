@@ -10,6 +10,9 @@ export function PortfoliosPanel({
   fmt,
   pnlClass,
   act,
+  executePortfolio,
+  isLive = false,
+  livePhrase = "I_UNDERSTAND_LIVE_ORDERS",
   loadPortfolio,
   refresh,
   api,
@@ -137,8 +140,20 @@ export function PortfoliosPanel({
                     <div className="actions-row">
                       <button
                         className="btn"
-                        title="Execute"
-                        onClick={() => act(() => api.execute(p._id), "Executed")}
+                        title={isLive ? "Execute LIVE" : "Execute"}
+                        onClick={() => {
+                          if (executePortfolio) {
+                            executePortfolio(p._id, p._name);
+                            return;
+                          }
+                          act(
+                            () =>
+                              isLive
+                                ? api.executeLive(p._id, livePhrase)
+                                : api.execute(p._id, livePhrase),
+                            isLive ? `LIVE · ${p._name}` : `Executed · ${p._name}`
+                          );
+                        }}
                       >
                         ▶
                       </button>

@@ -309,8 +309,7 @@ def option_chain(symbol: str, expiry: Optional[str] = None):
                 "exchange_instrument_id": inst.exchange_instrument_id,
                 "lot_size": getattr(inst, "lot_size", None) or lot_size,
             }
-            # Greeks are optional — skip by default for snappy chain refresh
-            rows.append(row)
+            rows.append(_enrich_chain_row(row=row, spot=spot, expiry=exp))
         rows.sort(key=lambda r: (r["strike"], r["type"]))
         atm = atm_strike(spot, step)
         return {
@@ -541,15 +540,28 @@ def disable_portfolio(pid: str):
         raise HTTPException(400, str(e))
 
 
+def _require_live_ready(phrase: Optional[str] = None) -> None:
+    """Gate LIVE order paths. Session already logged in ⇒ no re-confirm needed."""
+    settings = get_settings()
+    if not settings.is_live:
+        return
+    from app.brokers.jainam_xts import jainam_client
+
+    if jainam_client.interactive_logged_in:
+        return
+    if phrase == settings.live_confirm_phrase:
+        return
+    raise HTTPException(
+        400,
+        f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
+    )
+
+
 @router.post("/portfolios/{pid}/execute")
 def execute_portfolio(pid: str, confirm: Optional[str] = None):
     settings = get_settings()
     if settings.is_live:
-        if confirm != settings.live_confirm_phrase:
-            raise HTTPException(
-                400,
-                f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
-            )
+        _require_live_ready(confirm)
         from app.brokers.jainam_xts import jainam_client
 
         if not jainam_client.interactive_logged_in:
@@ -567,7 +579,7 @@ class ExecuteBody(BaseModel):
 
 
 @router.post("/portfolios/{pid}/execute-live")
-def execute_portfolio_live(pid: str, body: ExecuteBody):
+def execute_portfolio_live(pid: str, body: ExecuteBody = ExecuteBody()):
     return execute_portfolio(pid, confirm=body.confirm)
 
 
@@ -647,18 +659,65 @@ def quick_trade(req: QuickTradeRequest):
     exchange = meta["exchange"]
     product = Product.NRML if str(req.product).upper() != "MIS" else Product.MIS
 
+    # LIVE path
     if settings.is_live:
-        phrase = settings.live_confirm_phrase
-        if req.confirm != phrase:
-            raise HTTPException(
-                400,
-                f"LIVE quick trade requires confirm='{phrase}'",
-            )
-        from app.brokers.jainam_xts import jainam_broker, jainam_client
+        from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 
         if not jainam_client.interactive_logged_in:
+            phrase = settings.live_confirm_phrase
+            if req.confirm != phrase:
+                raise HTTPException(
+                    400,
+                    f"LIVE quick trade requires confirm='{phrase}'",
+                )
             raise HTTPException(400, "Not logged in to Jainam — Go LIVE + Login first")
+        # logged in → no re-confirm
 
+        results = []
+        for i, leg in enumerate(req.legs):
+            side = str(leg.transaction or "").upper()
+            if side not in ("BUY", "SELL"):
+                raise HTTPException(400, f"Invalid transaction on leg {i}: {leg.transaction}")
+            opt = str(leg.option_type or "").upper()
+            if opt not in ("CE", "PE"):
+                raise HTTPException(400, f"Invalid option_type on leg {i}")
+            leg_lot, _ = resolve_lot_and_freeze(
+                req.symbol,
+                trading_symbol=leg.trading_symbol,
+                exchange_instrument_id=getattr(leg, "exchange_instrument_id", None),
+            )
+            lots = max(1, int(leg.lots or 1)) * mult
+            qty = lots * leg_lot
+            tsym = leg.trading_symbol
+            order = Order(
+                portfolio_id="CHAIN",
+                portfolio_name=f"Chain {req.symbol}",
+                leg_id=i + 1,
+                exchange=exchange,
+                trading_symbol=tsym,
+                transaction=TransactionType.BUY if side == "BUY" else TransactionType.SELL,
+                option_type=OptionType.CE if opt == "CE" else OptionType.PE,
+                product=product,
+                order_type=OrderType.MARKET,
+                qty=qty,
+                strategy_tag="CHAIN",
+            )
+            iid = leg.exchange_instrument_id
+            if iid:
+                jainam_broker.register_instrument(tsym, int(iid))
+            placed = jainam_broker.place_order(order, wait_fill=False)
+            results.append(placed.model_dump(mode="json"))
+
+        ok = all(str(r.get("status") or "").upper() != "REJECTED" for r in results)
+        return {
+            "ok": ok,
+            "count": len(results),
+            "lot_multiplier": mult,
+            "lot_size": lot_size,
+            "orders": results,
+        }
+
+    # SIM path
     results = []
     for i, leg in enumerate(req.legs):
         side = str(leg.transaction or "").upper()
@@ -688,18 +747,10 @@ def quick_trade(req: QuickTradeRequest):
             qty=qty,
             strategy_tag="CHAIN",
         )
-        if settings.is_live:
-            from app.brokers.jainam_xts import jainam_broker
-
-            iid = leg.exchange_instrument_id
-            if iid:
-                jainam_broker.register_instrument(tsym, int(iid))
-            placed = jainam_broker.place_order(order, wait_fill=False)
-        else:
-            placed = broker.place_order(order)
+        placed = broker.place_order(order)
         results.append(placed.model_dump(mode="json"))
 
-        ok = all(str(r.get("status") or "").upper() != "REJECTED" for r in results)
+    ok = all(str(r.get("status") or "").upper() != "REJECTED" for r in results)
     return {
         "ok": ok,
         "count": len(results),
@@ -707,10 +758,6 @@ def quick_trade(req: QuickTradeRequest):
         "lot_size": lot_size,
         "orders": results,
     }
-
-
-@router.post("/orders/{order_id}/cancel")
-def cancel_order(order_id: str):
     o = broker.cancel_order(order_id)
     if not o:
         raise HTTPException(404, "Order not found")
@@ -809,14 +856,16 @@ def position_action(req: PositionActionRequest):
 
     # LIVE path
     if settings.is_live:
-        phrase = settings.live_confirm_phrase
-        if req.confirm != phrase:
-            raise HTTPException(
-                400,
-                f"LIVE position actions require confirm='{phrase}'",
-            )
-        from app.brokers.jainam_xts import JainamAPIError, jainam_broker
+        from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 
+        if not jainam_client.interactive_logged_in:
+            phrase = settings.live_confirm_phrase
+            if req.confirm != phrase:
+                raise HTTPException(
+                    400,
+                    f"LIVE position actions require confirm='{phrase}'",
+                )
+            raise HTTPException(400, "Login to Jainam first")
         try:
             if action == "roll":
                 return jainam_broker.roll_live_position(

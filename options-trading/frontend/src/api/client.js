@@ -106,7 +106,13 @@ export const api = {
     req(`/api/portfolios/${id}`, { method: "DELETE" }),
   enable: (id) => req(`/api/portfolios/${id}/enable`, { method: "POST" }),
   disable: (id) => req(`/api/portfolios/${id}/disable`, { method: "POST" }),
-  execute: (id) => req(`/api/portfolios/${id}/execute`, { method: "POST" }),
+  execute: (id, confirm) => {
+    const q = confirm ? `?confirm=${encodeURIComponent(confirm)}` : "";
+    return req(`/api/portfolios/${id}/execute${q}`, {
+      method: "POST",
+      body: JSON.stringify(confirm ? { confirm } : {}),
+    });
+  },
   squareOff: (id) =>
     req(`/api/portfolios/${id}/squareoff`, { method: "POST" }),
   complete: (id) =>

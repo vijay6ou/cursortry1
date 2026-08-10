@@ -4,9 +4,20 @@ import LegsDenseGrid from "./components/LegsDenseGrid";
 import { TagInheritanceSummary } from "./components/StrategyTagEditor";
 import PositionsPanel from "./components/PositionsPanel";
 import OptionChainPanel from "./components/OptionChainPanel";
+import ActivityLog from "./components/ActivityLog";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
 
+const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
+
+function fmtLogTs(d = new Date()) {
+  return d.toLocaleTimeString("en-GB", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 const emptyLeg = (id = 1) => ({
   id,
   idle: false,
@@ -191,26 +202,39 @@ export default function App({ onLock }) {
   const [msg, setMsg] = useState(null);
   const [err, setErr] = useState(null);
   const [failToasts, setFailToasts] = useState([]);
+  const [activityLog, setActivityLog] = useState([]);
+  const [logOpen, setLogOpen] = useState(true);
   const [editorTab, setEditorTab] = useState("entry");
   const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
   const [partValue, setPartValue] = useState("1");
   const [broker, setBroker] = useState(null);
-  const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 
   const selected = useMemo(
     () => portfolios.find((p) => p.config.id === selectedId) || null,
     [portfolios, selectedId]
   );
 
+  const logEvent = useCallback((level, text) => {
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ts: fmtLogTs(),
+      level: level || "info",
+      text: String(text || ""),
+    };
+    setActivityLog((prev) => [entry, ...prev].slice(0, 250));
+  }, []);
+
   const flash = (text, isErr = false) => {
     if (isErr) {
       pushFailToast(text);
+      logEvent("err", text);
       return;
     }
     setMsg(text);
     setErr(null);
+    if (text) logEvent("ok", text);
     setTimeout(() => {
       setMsg(null);
       setErr(null);
@@ -219,7 +243,9 @@ export default function App({ onLock }) {
 
   const pushFailToast = (text) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setFailToasts((t) => [...t.slice(-7), { id, text: String(text || "Order failed") }]);
+    const msgText = String(text || "Order failed");
+    setFailToasts((t) => [...t.slice(-7), { id, text: msgText }]);
+    logEvent("err", msgText);
     setTimeout(() => {
       setFailToasts((t) => t.filter((x) => x.id !== id));
     }, 5200);
@@ -583,17 +609,39 @@ export default function App({ onLock }) {
     setTab("builder");
   };
 
-  const act = async (fn, okMsg) => {
-    setBusy(true);
-    try {
-      await fn();
-      flash(okMsg);
-      await refresh();
-    } catch (e) {
-      flash(e.message, true);
-    } finally {
-      setBusy(false);
-    }
+  const act = (fn, okMsg, { block = false } = {}) => {
+    if (okMsg) logEvent("info", `→ ${okMsg}`);
+    if (block) setBusy(true);
+    return Promise.resolve()
+      .then(() => fn())
+      .then((res) => {
+        if (okMsg) {
+          setMsg(okMsg);
+          setErr(null);
+          logEvent("ok", okMsg);
+          setTimeout(() => {
+            setMsg((m) => (m === okMsg ? null : m));
+          }, 2200);
+        }
+        softBooks();
+        refresh();
+        return res;
+      })
+      .catch((e) => {
+        pushFailToast(e.message || String(e));
+      })
+      .finally(() => {
+        if (block) setBusy(false);
+      });
+  };
+
+  const executePortfolio = (id, name = id) => {
+    const live = !!broker?.is_live;
+    logEvent("info", `→ Execute ${name}${live ? " LIVE" : ""}`);
+    return act(
+      () => (live ? api.executeLive(id, LIVE_PHRASE) : api.execute(id, LIVE_PHRASE)),
+      live ? `LIVE execute · ${name}` : `Executed · ${name}`
+    );
   };
 
   const totalPnl = positions.reduce((s, p) => s + (p.pnl || 0), 0);
@@ -636,6 +684,12 @@ export default function App({ onLock }) {
       steps: extra.steps || 1,
     };
     if (broker?.is_live) body.confirm = LIVE_PHRASE;
+    logEvent(
+      "info",
+      `→ ${action.toUpperCase()} ${value} · ${p.trading_symbol}${
+        extra.roll_mode ? ` · ${extra.roll_mode}` : ""
+      }`
+    );
 
     // Fire-and-forget: never block Positions UI; toast only on failure
     return api
@@ -648,6 +702,13 @@ export default function App({ onLock }) {
             res.detail ||
             `${action} rejected for ${p.trading_symbol}`;
           pushFailToast(`${action.toUpperCase()} failed · ${p.trading_symbol}: ${reason}`);
+        } else {
+          logEvent(
+            "ok",
+            `${action.toUpperCase()} ${value} · ${p.trading_symbol}${
+              extra.roll_mode ? ` · ${extra.roll_mode}×${extra.steps || 1}` : ""
+            }`
+          );
         }
         softBooks();
         return res;
@@ -1542,13 +1603,7 @@ export default function App({ onLock }) {
                         className="btn btn-primary"
                         disabled={busy || (broker?.is_live && connState !== "LIVE")}
                         onClick={() =>
-                          act(async () => {
-                            if (broker?.is_live) {
-                              await api.executeLive(selectedId, LIVE_PHRASE);
-                            } else {
-                              await api.execute(selectedId);
-                            }
-                          }, broker?.is_live ? "LIVE order sent" : "Portfolio executed")
+                          executePortfolio(selectedId, selected?.config?.name || selectedId)
                         }
                       >
                         {broker?.is_live ? "Execute LIVE" : "Execute"}
@@ -1708,6 +1763,9 @@ export default function App({ onLock }) {
           fmt={fmt}
           pnlClass={pnlClass}
           act={act}
+          executePortfolio={executePortfolio}
+          isLive={!!broker?.is_live}
+          livePhrase={LIVE_PHRASE}
           loadPortfolio={loadPortfolio}
           refresh={refresh}
           api={api}
@@ -1754,6 +1812,7 @@ export default function App({ onLock }) {
           }
           onNotify={({ ok, text }) => {
             if (ok) {
+              logEvent("ok", text || "Chain order placed");
               softBooks();
             } else {
               pushFailToast(text);
@@ -1762,6 +1821,13 @@ export default function App({ onLock }) {
           }}
         />
       )}
+
+      <ActivityLog
+        entries={activityLog}
+        open={logOpen}
+        onToggle={() => setLogOpen((v) => !v)}
+        onClear={() => setActivityLog([])}
+      />
     </div>
   );
 }
