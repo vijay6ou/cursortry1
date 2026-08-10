@@ -5,18 +5,54 @@ import { TagInheritanceSummary } from "./components/StrategyTagEditor";
 import PositionsPanel from "./components/PositionsPanel";
 import OptionChainPanel from "./components/OptionChainPanel";
 import ActivityLog from "./components/ActivityLog";
+import NetPnlChart, { inPnlSession, nowIstParts, recordPnlSample } from "./components/NetPnlChart";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
 
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
+const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
 
 function fmtLogTs(d = new Date()) {
-  return d.toLocaleTimeString("en-GB", {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  });
+  }).format(d);
+}
+
+function loadPnlSamples() {
+  try {
+    const raw = localStorage.getItem(PNL_SAMPLES_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    const today = nowIstParts().date;
+    return Array.isArray(arr) ? arr.filter((s) => s.date === today) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePnlSamples(samples) {
+  try {
+    localStorage.setItem(PNL_SAMPLES_KEY, JSON.stringify(samples.slice(-2000)));
+  } catch {
+    /* ignore */
+  }
+}
+
+function rmsNetPnl(balance) {
+  try {
+    const rms = balance?.BalanceList?.[0]?.limitObject?.RMSSubLimits;
+    if (!rms) return null;
+    const unreal = Number(rms.UnrealizedMTM ?? rms.unrealizedMTM ?? 0);
+    const real = Number(rms.RealizedMTM ?? rms.realizedMTM ?? 0);
+    if (Number.isFinite(unreal) || Number.isFinite(real)) return (unreal || 0) + (real || 0);
+    const mtm = Number(rms.MTM ?? rms.mtm);
+    return Number.isFinite(mtm) ? mtm : null;
+  } catch {
+    return null;
+  }
 }
 const emptyLeg = (id = 1) => ({
   id,
@@ -203,7 +239,7 @@ export default function App({ onLock }) {
   const [err, setErr] = useState(null);
   const [failToasts, setFailToasts] = useState([]);
   const [activityLog, setActivityLog] = useState([]);
-  const [logOpen, setLogOpen] = useState(true);
+  const [pnlSamples, setPnlSamples] = useState(() => loadPnlSamples());
   const [editorTab, setEditorTab] = useState("entry");
   const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -216,36 +252,37 @@ export default function App({ onLock }) {
     [portfolios, selectedId]
   );
 
-  const logEvent = useCallback((level, text) => {
+  const logEvent = useCallback((level, text, details = {}, kind = "event") => {
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       ts: fmtLogTs(),
       level: level || "info",
+      kind,
       text: String(text || ""),
+      details: details || {},
     };
-    setActivityLog((prev) => [entry, ...prev].slice(0, 250));
+    setActivityLog((prev) => [entry, ...prev].slice(0, 400));
   }, []);
 
   const flash = (text, isErr = false) => {
     if (isErr) {
       pushFailToast(text);
-      logEvent("err", text);
       return;
     }
     setMsg(text);
     setErr(null);
-    if (text) logEvent("ok", text);
+    if (text) logEvent("ok", text, {}, "flash");
     setTimeout(() => {
       setMsg(null);
       setErr(null);
     }, 2500);
   };
 
-  const pushFailToast = (text) => {
+  const pushFailToast = (text, details = {}) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const msgText = String(text || "Order failed");
     setFailToasts((t) => [...t.slice(-7), { id, text: msgText }]);
-    logEvent("err", msgText);
+    logEvent("err", msgText, details, "fail");
     setTimeout(() => {
       setFailToasts((t) => t.filter((x) => x.id !== id));
     }, 5200);
@@ -254,6 +291,10 @@ export default function App({ onLock }) {
   const softBooks = useCallback(() => {
     api.orders().then(setOrders).catch(() => {});
     api.positions().then(setPositions).catch(() => {});
+    api
+      .brokerBalance()
+      .then((bal) => setBalance(bal?.balance || null))
+      .catch(() => {});
   }, []);
 
   const refresh = useCallback(async () => {
@@ -644,7 +685,33 @@ export default function App({ onLock }) {
     );
   };
 
-  const totalPnl = positions.reduce((s, p) => s + (p.pnl || 0), 0);
+  const positionsPnl = useMemo(
+    () => positions.reduce((s, p) => s + (Number(p.pnl) || 0), 0),
+    [positions]
+  );
+  const balancePnl = useMemo(() => rmsNetPnl(balance), [balance]);
+  // Prefer broker RMS net when available (matches net positions desk total)
+  const totalPnl =
+    balancePnl != null && broker?.is_live ? balancePnl : positionsPnl;
+  const unrealizedSum = useMemo(
+    () => positions.reduce((s, p) => s + (Number(p.unrealized_pnl) || 0), 0),
+    [positions]
+  );
+  const realizedSum = useMemo(
+    () => positions.reduce((s, p) => s + (Number(p.realized_pnl) || 0), 0),
+    [positions]
+  );
+
+  // Sample Net PnL into 3-minute IST buckets during session
+  useEffect(() => {
+    if (!inPnlSession()) return;
+    setPnlSamples((prev) => {
+      const next = recordPnlSample(prev, totalPnl);
+      savePnlSamples(next);
+      return next;
+    });
+  }, [totalPnl, positions]);
+
   const spotU = underlyings.find((u) => u.symbol === config.symbol);
   const valuePerLot = selected?.value_per_lot ?? null;
   const valueAllLots =
@@ -686,12 +753,23 @@ export default function App({ onLock }) {
     if (broker?.is_live) body.confirm = LIVE_PHRASE;
     logEvent(
       "info",
-      `→ ${action.toUpperCase()} ${value} · ${p.trading_symbol}${
-        extra.roll_mode ? ` · ${extra.roll_mode}` : ""
-      }`
+      `→ ${action.toUpperCase()} ${value} · ${p.trading_symbol}`,
+      {
+        action,
+        value,
+        trading_symbol: p.trading_symbol,
+        side: p.transaction,
+        option_type: p.option_type,
+        strike: p.strike,
+        product: p.product,
+        open_qty: p.qty,
+        roll_mode: extra.roll_mode,
+        steps: extra.steps,
+        net_pnl: totalPnl,
+      },
+      "position"
     );
 
-    // Fire-and-forget: never block Positions UI; toast only on failure
     return api
       .positionAction(body)
       .then((res) => {
@@ -701,13 +779,45 @@ export default function App({ onLock }) {
             res.message ||
             res.detail ||
             `${action} rejected for ${p.trading_symbol}`;
-          pushFailToast(`${action.toUpperCase()} failed · ${p.trading_symbol}: ${reason}`);
+          pushFailToast(`${action.toUpperCase()} failed · ${p.trading_symbol}: ${reason}`, {
+            action,
+            trading_symbol: p.trading_symbol,
+            value,
+            order: res.order,
+            error: reason,
+          });
         } else {
+          const o = res?.order || {};
           logEvent(
             "ok",
-            `${action.toUpperCase()} ${value} · ${p.trading_symbol}${
-              extra.roll_mode ? ` · ${extra.roll_mode}×${extra.steps || 1}` : ""
-            }`
+            `${action.toUpperCase()} filled · ${p.trading_symbol}`,
+            {
+              action: res?.action || action,
+              side: res?.side || o.transaction,
+              qty: res?.qty ?? o.qty,
+              lot_size: res?.lot_size,
+              value,
+              trading_symbol: p.trading_symbol,
+              rolled_to: res?.rolled_to,
+              roll_mode: res?.roll_mode || extra.roll_mode,
+              steps: extra.steps,
+              order: o,
+              exit: res?.exit,
+              entry: res?.entry,
+              plan: res?.plan,
+              slices: res?.slices,
+              net_pnl: totalPnl,
+              summary: [
+                res?.side || o.transaction,
+                `qty ${res?.qty ?? o.qty ?? "?"}`,
+                o.status,
+                o.avg_price ? `avg ${o.avg_price}` : null,
+                res?.rolled_to ? `→ ${res.rolled_to}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            },
+            "position"
           );
         }
         softBooks();
@@ -715,7 +825,8 @@ export default function App({ onLock }) {
       })
       .catch((e) => {
         pushFailToast(
-          `${action.toUpperCase()} failed · ${p.trading_symbol}: ${e.message || e}`
+          `${action.toUpperCase()} failed · ${p.trading_symbol}: ${e.message || e}`,
+          { action, trading_symbol: p.trading_symbol, value, error: String(e.message || e) }
         );
         softBooks();
         throw e;
@@ -771,7 +882,14 @@ export default function App({ onLock }) {
           <span className="pill tabular">
             Pos <strong>{String(positions.length).padStart(2, "\u00a0")}</strong>
           </span>
-          <span className={`pill tabular ${pnlClass(totalPnl)}`}>
+          <span
+            className={`pill tabular ${pnlClass(totalPnl)}`}
+            title={
+              balancePnl != null
+                ? `Broker RMS Unrealized+Realized · positions Σ ${fmt(positionsPnl)} (U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)})`
+                : `Positions Σ Unrealized+Realized (U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)})`
+            }
+          >
             Net PnL <strong className="mono">{fmt(totalPnl)}</strong>
           </span>
           <span className="pill pill-margin tabular">
@@ -888,6 +1006,7 @@ export default function App({ onLock }) {
           ["positions", "Positions"],
           ["strategies", "Strategy Tags"],
           ["chain", "Option Chain"],
+          ["activity", "Activity"],
         ].map(([id, label]) => (
           <button
             key={id}
@@ -895,6 +1014,9 @@ export default function App({ onLock }) {
             onClick={() => setTab(id)}
           >
             {label}
+            {id === "activity" && activityLog.length > 0 ? (
+              <span className="tab-count">{activityLog.length}</span>
+            ) : null}
           </button>
         ))}
       </nav>
@@ -1777,19 +1899,36 @@ export default function App({ onLock }) {
       )}
 
       {tab === "positions" && (
-        <PositionsPanel
-          positions={positions}
-          totalPnl={totalPnl}
-          fmt={fmt}
-          pnlClass={pnlClass}
-          runPosAction={runPosAction}
-          busy={busy}
-          brokerLive={!!broker?.is_live}
-          connLive={connState === "LIVE"}
-          posDraft={posDraft}
-          setPosDraft={setPosDraft}
-          underlyings={underlyings}
-        />
+        <div className="stack">
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Net PnL</h2>
+              <span className={`mono tabular ${pnlClass(totalPnl)}`}>
+                {fmt(totalPnl)}
+                <span className="muted" style={{ marginLeft: 10, fontWeight: 500 }}>
+                  U {fmt(unrealizedSum)} · R {fmt(realizedSum)}
+                  {balancePnl != null ? " · RMS" : ""}
+                </span>
+              </span>
+            </div>
+            <div className="panel-body">
+              <NetPnlChart samples={pnlSamples} fmt={fmt} />
+            </div>
+          </div>
+          <PositionsPanel
+            positions={positions}
+            totalPnl={totalPnl}
+            fmt={fmt}
+            pnlClass={pnlClass}
+            runPosAction={runPosAction}
+            busy={busy}
+            brokerLive={!!broker?.is_live}
+            connLive={connState === "LIVE"}
+            posDraft={posDraft}
+            setPosDraft={setPosDraft}
+            underlyings={underlyings}
+          />
+        </div>
       )}
 
       {tab === "strategies" && (
@@ -1810,24 +1949,57 @@ export default function App({ onLock }) {
           isLive={
             !!(conn?.is_live || conn?.connection_state === "LIVE" || broker?.trading_mode === "LIVE")
           }
-          onNotify={({ ok, text }) => {
+          onNotify={({ ok, text, res, legs }) => {
+            const orders = res?.orders || [];
+            const details = {
+              summary: text,
+              net_pnl: totalPnl,
+              lot_size: res?.lot_size,
+              count: res?.count,
+              legs: (legs || orders).map((o, i) => ({
+                transaction: o.transaction,
+                option_type: o.option_type,
+                strike: o.strike,
+                trading_symbol: o.trading_symbol,
+                lots: o.lots,
+                qty: o.qty ?? (o.lots && res?.lot_size ? o.lots * res.lot_size : undefined),
+                product: o.product,
+                status: o.status,
+                avg_price: o.avg_price,
+                filled_qty: o.filled_qty,
+                message: o.message,
+                order_id: o.id,
+              })),
+            };
             if (ok) {
-              logEvent("ok", text || "Chain order placed");
+              logEvent("ok", text || `Placed ${orders.length || res?.count || 0} leg(s)`, details, "chain");
               softBooks();
             } else {
-              pushFailToast(text);
+              pushFailToast(text, details);
               softBooks();
             }
           }}
         />
       )}
 
-      <ActivityLog
-        entries={activityLog}
-        open={logOpen}
-        onToggle={() => setLogOpen((v) => !v)}
-        onClear={() => setActivityLog([])}
-      />
+      {tab === "activity" && (
+        <div className="stack">
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Net PnL · Session</h2>
+              <span className={`mono tabular ${pnlClass(totalPnl)}`}>{fmt(totalPnl)}</span>
+            </div>
+            <div className="panel-body">
+              <NetPnlChart samples={pnlSamples} fmt={fmt} />
+            </div>
+          </div>
+          <ActivityLog
+            entries={activityLog}
+            onClear={() => setActivityLog([])}
+            fmt={fmt}
+          />
+        </div>
+      )}
     </div>
   );
 }

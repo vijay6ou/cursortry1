@@ -774,6 +774,16 @@ def order_to_market(order_id: str):
 
 @router.get("/positions")
 def list_positions(portfolio_id: Optional[str] = None):
+    settings = get_settings()
+    if settings.is_live:
+        from app.brokers.jainam_xts import jainam_broker
+
+        # Always fresh for UI Net PnL (adjust path still uses short cache)
+        jainam_broker.invalidate_positions_cache()
+        return [
+            p.model_dump(mode="json")
+            for p in jainam_broker.list_positions(portfolio_id, use_cache=False)
+        ]
     return [p.model_dump(mode="json") for p in broker.list_positions(portfolio_id)]
 
 

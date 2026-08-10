@@ -391,7 +391,10 @@ class Position(BaseModel):
     qty: int
     avg_price: float
     ltp: float = 0.0
-    pnl: float = 0.0
+    pnl: float = 0.0  # UnrealizedMTM + RealizedMTM (broker net)
+    unrealized_pnl: float = 0.0
+    realized_pnl: float = 0.0
+    mtm: float = 0.0
     strategy_tag: str = "DEFAULT"
     strike: Optional[float] = None
     expiry: Optional[date] = None

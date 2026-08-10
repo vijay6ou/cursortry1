@@ -1111,12 +1111,23 @@ class JainamBroker:
         self._pos_cache = None
         self._pos_cache_at = 0.0
 
-    def list_positions(self, portfolio_id: str | None = None) -> list[Position]:
+    @staticmethod
+    def _row_float(row: dict, *keys: str) -> float:
+        for k in keys:
+            if k in row and row[k] is not None and row[k] != "":
+                try:
+                    return float(row[k])
+                except (TypeError, ValueError):
+                    continue
+        return 0.0
+
+    def list_positions(self, portfolio_id: str | None = None, *, use_cache: bool = True) -> list[Position]:
         import time as _time
 
         now = _time.monotonic()
         if (
-            self._pos_cache is not None
+            use_cache
+            and self._pos_cache is not None
             and (now - self._pos_cache_at) < self._pos_cache_ttl
         ):
             out = self._pos_cache
@@ -1142,16 +1153,30 @@ class JainamBroker:
                     qty = int(float(row.get("Quantity") or row.get("NetQuantity") or 0))
                 except Exception:
                     qty = 0
-                if qty == 0:
+                unreal = self._row_float(row, "UnrealizedMTM")
+                real = self._row_float(row, "RealizedMTM")
+                mtm = self._row_float(row, "MTM")
+                # Broker net day PnL = unrealized + realized (not MTM alone)
+                pnl = unreal + real
+                if pnl == 0.0 and mtm != 0.0:
+                    pnl = mtm
+                # Keep flat (qty=0) rows when they still carry realized PnL
+                if qty == 0 and abs(pnl) < 1e-9 and abs(real) < 1e-9:
                     continue
-                txn = TransactionType.BUY if qty > 0 else TransactionType.SELL
-                buy_avg = float(row.get("BuyAveragePrice") or row.get("ActualBuyAveragePrice") or 0)
-                sell_avg = float(
-                    row.get("SellAveragePrice") or row.get("ActualSellAveragePrice") or 0
-                )
-                avg = buy_avg if qty > 0 else sell_avg
+                txn = TransactionType.BUY if qty >= 0 else TransactionType.SELL
+                if qty == 0:
+                    # Infer side from buy/sell amounts if available
+                    buy_qty = self._row_float(row, "BuyQuantity", "BuyQty")
+                    sell_qty = self._row_float(row, "SellQuantity", "SellQty")
+                    if sell_qty > buy_qty:
+                        txn = TransactionType.SELL
+                    else:
+                        txn = TransactionType.BUY
+                buy_avg = self._row_float(row, "BuyAveragePrice", "ActualBuyAveragePrice")
+                sell_avg = self._row_float(row, "SellAveragePrice", "ActualSellAveragePrice")
+                avg = buy_avg if (qty > 0 or txn == TransactionType.BUY) else sell_avg
                 if not avg:
-                    avg = float(row.get("AverageTradedPrice") or row.get("BEP") or 0)
+                    avg = self._row_float(row, "AverageTradedPrice", "BEP")
                 tsym = str(row.get("TradingSymbol") or "")
                 opt = OptionType.CE if " CE" in f" {tsym}" or tsym.endswith("CE") else OptionType.PE
                 if " PE" in f" {tsym}" or tsym.endswith("PE"):
@@ -1159,7 +1184,6 @@ class JainamBroker:
                 elif " CE" in f" {tsym}" or tsym.endswith("CE"):
                     opt = OptionType.CE
                 seg = str(row.get("ExchangeSegment") or "NSEFO")
-                mtm = float(row.get("MTM") or row.get("UnrealizedMTM") or row.get("RealizedMTM") or 0)
                 raw_iid = row.get("ExchangeInstrumentId") or row.get("ExchangeInstrumentID")
                 try:
                     iid = int(raw_iid) if raw_iid not in (None, "", 0, "0") else None
@@ -1183,26 +1207,35 @@ class JainamBroker:
                         transaction=txn,
                         qty=abs(qty),
                         avg_price=avg,
-                        ltp=float(row.get("LTP") or row.get("LastTradedPrice") or 0),
-                        pnl=mtm,
+                        ltp=self._row_float(row, "LTP", "LastTradedPrice"),
+                        pnl=pnl,
+                        unrealized_pnl=unreal,
+                        realized_pnl=real,
+                        mtm=mtm,
                         exchange_instrument_id=iid,
                     )
                 )
-            # Enrich LTP from live feed when broker omits it
+            # Enrich LTP from live feed when broker omits it; recompute only if no broker PnL
             if out:
                 try:
                     from app.market.live_feed import live_market
 
                     for p in out:
-                        if p.ltp:
-                            continue
-                        q = live_market.quote(p.trading_symbol)
-                        if q and q.ltp:
-                            p.ltp = q.ltp
-                            # rough MTM if broker sent 0
-                            if not p.pnl and p.avg_price:
-                                mult = 1 if p.transaction == TransactionType.BUY else -1
-                                p.pnl = (p.ltp - p.avg_price) * p.qty * mult
+                        if not p.ltp:
+                            q = live_market.quote(p.trading_symbol)
+                            if q and q.ltp:
+                                p.ltp = q.ltp
+                        if (
+                            abs(p.pnl) < 1e-9
+                            and abs(p.unrealized_pnl) < 1e-9
+                            and abs(p.realized_pnl) < 1e-9
+                            and p.ltp
+                            and p.avg_price
+                            and p.qty
+                        ):
+                            mult = 1 if p.transaction == TransactionType.BUY else -1
+                            p.pnl = (p.ltp - p.avg_price) * p.qty * mult
+                            p.unrealized_pnl = p.pnl
                 except Exception:
                     pass
             self._pos_cache = out

@@ -144,25 +144,58 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     api
       .quickTrade(body)
       .then((res) => {
+        const legsMeta = body.legs.map((l) => {
+          const match = (res.orders || []).find(
+            (o) => o.trading_symbol === l.trading_symbol && o.transaction === l.transaction
+          );
+          return {
+            ...l,
+            qty: (l.lots || 1) * (res.lot_size || lotSize),
+            product,
+            status: match?.status,
+            avg_price: match?.avg_price,
+            filled_qty: match?.filled_qty,
+            message: match?.message,
+            id: match?.id,
+          };
+        });
         if (!res.ok) {
           const failed = (res.orders || [])
             .filter((o) => String(o.status || "").toUpperCase() === "REJECTED")
-            .map((o) => `${o.trading_symbol || "?"}: ${o.message || o.status}`)
+            .map(
+              (o) =>
+                `${o.transaction || ""} ${o.trading_symbol || "?"} qty ${o.qty}: ${
+                  o.message || o.status
+                }`
+            )
             .join(" · ");
           const text = failed || `Quick trade failed · ${res.count || 0} leg(s)`;
           setFlash({ ok: false, text });
           setTimeout(() => setFlash((f) => (f && f.text === text ? null : f)), 5000);
-          onNotify?.({ ok: false, text });
+          onNotify?.({ ok: false, text, res, legs: legsMeta });
         } else {
           setFlash(null);
-          onNotify?.({ ok: true, text: `Placed ${res.count} leg(s)` });
+          const detail = (res.orders || [])
+            .map(
+              (o) =>
+                `${o.transaction} ${o.trading_symbol} qty ${o.qty}${
+                  o.avg_price ? ` @ ${o.avg_price}` : ""
+                } · ${o.status}`
+            )
+            .join(" | ");
+          onNotify?.({
+            ok: true,
+            text: detail || `Placed ${res.count} leg(s) · ${product}`,
+            res,
+            legs: legsMeta,
+          });
         }
       })
       .catch((e) => {
         const text = e.message || String(e);
         setFlash({ ok: false, text });
         setTimeout(() => setFlash((f) => (f && f.text === text ? null : f)), 5000);
-        onNotify?.({ ok: false, text });
+        onNotify?.({ ok: false, text, legs: body.legs });
       });
   };
 
