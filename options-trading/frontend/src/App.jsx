@@ -242,18 +242,22 @@ export default function App({ onLock }) {
       setOrders(o);
       setPositions(pos);
       setBroker(b);
-      if (b?.is_live && b?.jainam?.interactive_logged_in) {
-        try {
-          const bal = await api.brokerBalance();
-          setBalance(bal?.balance || null);
-        } catch {
-          /* keep previous balance to avoid pill flicker */
-        }
-      }
     } catch (e) {
       /* ignore transient */
     }
   }, []);
+
+  const refreshBalance = useCallback(async () => {
+    try {
+      const b = broker;
+      if (b?.is_live && b?.jainam?.interactive_logged_in) {
+        const bal = await api.brokerBalance();
+        setBalance(bal?.balance || null);
+      }
+    } catch {
+      /* keep previous balance */
+    }
+  }, [broker]);
 
   const refreshTags = useCallback(async () => {
     try {
@@ -284,9 +288,14 @@ export default function App({ onLock }) {
   }, [refresh, refreshTags]);
 
   useEffect(() => {
-    const id = setInterval(refresh, 2500);
+    const id = setInterval(refresh, 4000);
     return () => clearInterval(id);
   }, [refresh]);
+
+  useEffect(() => {
+    const id = setInterval(refreshBalance, 12000);
+    return () => clearInterval(id);
+  }, [refreshBalance]);
 
   useEffect(() => {
     const id = setInterval(refreshTags, 15000);

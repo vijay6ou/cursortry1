@@ -739,6 +739,9 @@ class JainamBroker:
         self.positions: dict[str, Position] = {}
         # map trading_symbol -> exchangeInstrumentID
         self.instrument_ids: dict[str, int] = {}
+        self._pos_cache: list[Position] | None = None
+        self._pos_cache_at: float = 0.0
+        self._pos_cache_ttl: float = 0.45  # seconds — rapid Buy/Sell reuse
 
     def register_instrument(self, trading_symbol: str, exchange_instrument_id: int) -> None:
         self.instrument_ids[trading_symbol] = int(exchange_instrument_id)
@@ -873,6 +876,7 @@ class JainamBroker:
             self.orders[order.id] = order
 
         if not wait_fill:
+            self.invalidate_positions_cache()
             return order
 
         # Poll briefly for fill (portfolio engine path)
@@ -885,6 +889,7 @@ class JainamBroker:
         if order.status == OrderStatus.COMPLETE:
             with self._lock:
                 self._update_position(order)
+        self.invalidate_positions_cache()
         return order
 
     def _place_single_locked(self, order: Order, iid: int) -> Order:
@@ -1102,7 +1107,23 @@ class JainamBroker:
             pass
         return datetime.utcnow()
 
+    def invalidate_positions_cache(self) -> None:
+        self._pos_cache = None
+        self._pos_cache_at = 0.0
+
     def list_positions(self, portfolio_id: str | None = None) -> list[Position]:
+        import time as _time
+
+        now = _time.monotonic()
+        if (
+            self._pos_cache is not None
+            and (now - self._pos_cache_at) < self._pos_cache_ttl
+        ):
+            out = self._pos_cache
+            if portfolio_id:
+                return [p for p in out if p.portfolio_id == portfolio_id]
+            return list(out)
+
         try:
             raw = self.client.get_positions("NetWise")
             rows = []
@@ -1184,7 +1205,11 @@ class JainamBroker:
                                 p.pnl = (p.ltp - p.avg_price) * p.qty * mult
                 except Exception:
                     pass
-                return out
+            self._pos_cache = out
+            self._pos_cache_at = now
+            if portfolio_id:
+                return [p for p in out if p.portfolio_id == portfolio_id]
+            return list(out)
         except Exception as exc:
             logger.warning("Live positions fetch failed: %s", exc)
         positions = list(self.positions.values())

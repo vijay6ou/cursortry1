@@ -289,10 +289,8 @@ def option_chain(symbol: str, expiry: Optional[str] = None):
                 meta_rows.append((inst, strike, opt))
         if watch:
             live_market.watch_instruments(watch)
-            try:
-                live_market._poll_once()
-            except Exception:
-                pass
+            # Do NOT call _poll_once() here — the live feed thread already
+            # polls ~700ms. Sync poll on every chain GET blocked the UI 2–5s.
         rows = []
         for inst, strike, opt in meta_rows:
             q = (
@@ -311,7 +309,8 @@ def option_chain(symbol: str, expiry: Optional[str] = None):
                 "exchange_instrument_id": inst.exchange_instrument_id,
                 "lot_size": getattr(inst, "lot_size", None) or lot_size,
             }
-            rows.append(_enrich_chain_row(row=row, spot=spot, expiry=exp))
+            # Greeks are optional — skip by default for snappy chain refresh
+            rows.append(row)
         rows.sort(key=lambda r: (r["strike"], r["type"]))
         atm = atm_strike(spot, step)
         return {

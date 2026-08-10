@@ -73,15 +73,24 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
   useEffect(() => {
     if (!expiry) return;
     let dead = false;
-    const load = () =>
+    let inflight = false;
+    const load = () => {
+      if (dead || inflight) return;
+      // Skip refresh while tab is hidden — keep clicks snappy
+      if (typeof document !== "undefined" && document.hidden) return;
+      inflight = true;
       api
         .chain(symbol, expiry)
         .then((c) => {
           if (!dead) setChain(c);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inflight = false;
+        });
+    };
     load();
-    const id = setInterval(load, 1500);
+    const id = setInterval(load, 2500);
     return () => {
       dead = true;
       clearInterval(id);
