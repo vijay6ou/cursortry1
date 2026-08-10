@@ -1,0 +1,3007 @@
+"""Core multi-leg options portfolio execution engine."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import threading
+import time
+from datetime import date, datetime, time as dtime
+from typing import Optional
+
+from app.runtime_access import broker, market_data
+from app.core.enums import (
+    DayOfWeek,
+    GreekSide,
+    GreekValueType,
+    LegsExecution,
+    LegStatus,
+    OnAction,
+    OnLegFail,
+    OptionType,
+    OrderType,
+    PortfolioExecutionMode,
+    PortfolioStatus,
+    PriceType,
+    RelativeStrike,
+    TargetSLType,
+    TransactionType,
+    UnderlyingType,
+)
+from app.engine.market_clock import now_ist
+from app.engine.strategies import build_strategy_legs
+from app.engine.utils import (
+    adjust_price,
+    apply_offset,
+    parse_value,
+    premium_gap_ok,
+    signed_premium,
+    wait_and_trade_price,
+    within_time,
+)
+from app.market.greeks import atm_strike, bs_greeks, round_to_strike
+from app.market.instruments import UNDERLYINGS, instrument_master, trading_symbol
+from app.models.schemas import (
+    LegConfig,
+    LegRuntime,
+    Order,
+    PortfolioConfig,
+    PortfolioRuntime,
+    StrategyTag,
+    UserAccount,
+)
+
+logger = logging.getLogger("options.engine")
+
+
+DAY_MAP = {
+    0: DayOfWeek.MON,
+    1: DayOfWeek.TUE,
+    2: DayOfWeek.WED,
+    3: DayOfWeek.THU,
+    4: DayOfWeek.FRI,
+}
+
+
+class PortfolioEngine:
+    """Manages portfolios, monitors market, executes multi-leg strategies."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.portfolios: dict[str, PortfolioRuntime] = {}
+        from app.models.schemas import StrategyGroupDefaults
+
+        self.strategies: dict[str, StrategyTag] = {
+            "DEFAULT": StrategyTag(
+                name="DEFAULT",
+                defaults=StrategyGroupDefaults(
+                    product="NRML",
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=False,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
+                    legs_execution="Parallel",
+                    on_leg_fail="ExitPlacedLegs",
+                    start_time="09:20:00",
+                    end_time="15:20:00",
+                    sqoff_time="15:25:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    execution_mode="Manual",
+                    target_type="Premium",
+                    target_value="65%",
+                    sl_type="Premium",
+                    sl_value="125%",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
+                    reexecute_count=3,
+                ),
+            ),
+            "SCALPING": StrategyTag(
+                name="SCALPING",
+                max_loss=5000,
+                defaults=StrategyGroupDefaults(
+                    product="NRML",
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=False,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
+                    start_time="09:20:00",
+                    end_time="15:15:00",
+                    sqoff_time="15:20:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    target_type="Premium",
+                    target_value="30%",
+                    sl_type="Premium",
+                    sl_value="60%",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
+                    reexecute_count=5,
+                ),
+            ),
+            "POSITIONAL": StrategyTag(
+                name="POSITIONAL",
+                max_loss=15000,
+                defaults=StrategyGroupDefaults(
+                    product="NRML",
+                    buy_trades_first=True,
+                    tgt_sl_on_per_lot=True,
+                    move_sl_to_cost=True,
+                    positional=True,
+                    implied_future=True,
+                    allow_far_strikes=True,
+                    premium_greek_legs=True,
+                    leg_sl_at_broker=False,
+                    start_time="09:20:00",
+                    end_time="15:20:00",
+                    sqoff_time="15:25:00",
+                    entry_order_type="MARKET",
+                    exit_order_type="MARKET",
+                    target_type="Premium",
+                    target_value="80%",
+                    sl_type="Premium",
+                    sl_value="150%",
+                    on_target="SqOff_Current_Portfolio",
+                    on_sl="SqOff_Current_Portfolio",
+                    reexecute_count=1,
+                ),
+            ),
+        }
+        self.users: dict[str, UserAccount] = {
+            "SIMULATOR": UserAccount(id="SIMULATOR", name="Simulator", broker="SIMULATOR")
+        }
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        # book signatures for minute/tiny change activity (fills/status/lots)
+        self._book_sigs: dict[str, tuple] = {}
+        self._sim_clock: Optional[datetime] = None  # None = use wall clock
+        self._use_sim_clock = False
+
+    # ------------------------------------------------------------------ clock
+    def now(self) -> datetime:
+        """Wall clock in IST (naive). Session times are always India market hours."""
+        if self._use_sim_clock and self._sim_clock:
+            return self._sim_clock
+        return now_ist()
+
+    def set_sim_time(self, dt: datetime | None) -> None:
+        self._sim_clock = dt
+        self._use_sim_clock = dt is not None
+
+    def advance_sim_seconds(self, seconds: float) -> None:
+        if self._sim_clock:
+            from datetime import timedelta
+
+            self._sim_clock += timedelta(seconds=seconds)
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self.load_persisted()
+        from app.brokers.runtime import runtime
+
+        runtime.ensure_started()
+        self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="engine")
+        self._thread.start()
+
+    def persist(self) -> None:
+        """Write all portfolio configs + status to disk."""
+        try:
+            from app.storage.portfolio_store import runtime_to_snapshot, save_snapshots
+
+            with self._lock:
+                snaps = [runtime_to_snapshot(rt) for rt in self.portfolios.values()]
+            save_snapshots(snaps)
+        except Exception as exc:
+            logger.exception("Portfolio persist failed: %s", exc)
+
+    def persist_tags(self) -> None:
+        """Write all strategy tags to disk (custom tags survive restart)."""
+        try:
+            from app.storage.portfolio_store import save_tags
+
+            with self._lock:
+                tags = [t.model_dump(mode="json") for t in self.strategies.values()]
+            save_tags(tags)
+        except Exception as exc:
+            logger.exception("Strategy tag persist failed: %s", exc)
+
+    def load_persisted(self) -> int:
+        """Rehydrate portfolios + strategy tags from disk (as DISABLED — safe after restart)."""
+        try:
+            from app.storage.portfolio_store import load_tags
+
+            for raw in load_tags():
+                try:
+                    tag = StrategyTag.model_validate(raw)
+                    self.strategies[tag.name] = tag
+                except Exception as exc:
+                    logger.warning("Skip bad strategy tag snapshot: %s", exc)
+        except Exception as exc:
+            logger.exception("Strategy tag load failed: %s", exc)
+        try:
+            from app.models.schemas import PortfolioConfig
+            from app.storage.portfolio_store import load_snapshots, portfolios_path
+
+            snaps = load_snapshots()
+            if not snaps:
+                logger.info("No persisted portfolios at %s", portfolios_path())
+                return 0
+            n = 0
+            with self._lock:
+                for snap in snaps:
+                    rt = None
+                    try:
+                        if snap.get("runtime"):
+                            # v2 — full runtime with fills/PnL/baselines
+                            rt = PortfolioRuntime.model_validate(snap["runtime"])
+                        else:
+                            # v1 legacy — config only, comes back disabled
+                            cfg = PortfolioConfig.model_validate(snap.get("config") or snap)
+                            rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.DISABLED)
+                            rt.legs = [
+                                LegRuntime(
+                                    config=leg,
+                                    status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
+                                )
+                                for leg in cfg.legs
+                            ]
+                    except Exception as exc:
+                        logger.warning("Skip bad portfolio snapshot: %s", exc)
+                        continue
+                    if rt.config.id in self.portfolios:
+                        continue
+                    self._restore_fixups(rt)
+                    self.portfolios[rt.config.id] = rt
+                    self._refresh_values(rt)
+                    try:
+                        from app.engine.activity import book_signature
+
+                        self._book_sigs[rt.config.id] = book_signature(rt)
+                    except Exception:
+                        pass
+                    n += 1
+            logger.info("Loaded %s portfolios from %s", n, portfolios_path())
+            return n
+        except Exception as exc:
+            logger.exception("Portfolio load failed: %s", exc)
+            return 0
+
+    _OPENISH = (LegStatus.OPEN, LegStatus.PARTIAL)
+    _CARRYABLE = (
+        LegStatus.OPEN,
+        LegStatus.PARTIAL,
+        LegStatus.PENDING,
+        LegStatus.IDLE,
+        LegStatus.WAIT_AND_TRADE,
+        LegStatus.RANGE_BREAKOUT,
+        LegStatus.REENTRY_WAITING,
+    )
+
+    def _sweep_expired_legs(self, rt: PortfolioRuntime) -> bool:
+        """Close legs whose contract expired (not carried to next day).
+
+        Returns True when anything changed.
+        """
+        today = self.now().date()
+        changed = False
+        for leg in rt.legs:
+            exp = leg.config.expiry or rt.config.expiry
+            if not exp or exp >= today:
+                continue
+            if leg.status in self._CARRYABLE:
+                if leg.status in self._OPENISH:
+                    leg.notes.append(
+                        f"Contract expired {exp} — settled by exchange, not carried"
+                    )
+                    leg.exit_time = self.now()
+                else:
+                    leg.notes.append(f"Contract expired {exp} — leg dropped")
+                leg.status = LegStatus.COMPLETED
+                leg.filled_qty = 0
+                changed = True
+        return changed
+
+    def _note(
+        self,
+        rt: PortfolioRuntime,
+        text: str,
+        *,
+        level: str = "info",
+        kind: str = "engine",
+        extra: Optional[dict] = None,
+    ) -> None:
+        """Append portfolio message AND persist a full activity event (complete info)."""
+        msg = str(text)
+        rt.messages = (list(rt.messages or []) + [msg])[-30:]
+        try:
+            from app.engine.activity import record_portfolio_event
+
+            # Errors get err level when the message looks like a failure
+            lvl = level
+            if level == "info" and msg.lower().startswith("error"):
+                lvl = "err"
+            record_portfolio_event(rt, msg, level=lvl, kind=kind, extra=extra)
+        except Exception as exc:
+            logger.debug("activity note failed: %s", exc)
+
+    def _watch_book_changes(self, rt: PortfolioRuntime) -> None:
+        """Log every tiny book change (status/fill/lots/avg) with complete leg detail."""
+        try:
+            from app.engine.activity import book_signature, record_portfolio_event
+
+            pid = rt.config.id
+            sig = book_signature(rt)
+            prev = self._book_sigs.get(pid)
+            self._book_sigs[pid] = sig
+            if prev is None or prev == sig:
+                return
+            record_portfolio_event(
+                rt,
+                f"Book change · {rt.config.name} · {rt.status.value if hasattr(rt.status, 'value') else rt.status}",
+                level="ok",
+                kind="book",
+                extra={"change": "book_delta", "prev_status": prev[0] if prev else None},
+            )
+        except Exception as exc:
+            logger.debug("book watch failed: %s", exc)
+
+    def _restore_fixups(self, rt: PortfolioRuntime) -> None:
+        """Post-restore sanity: expired contracts closed, running books resume."""
+        rt.messages = list(rt.messages or [])[-30:]
+        self._sweep_expired_legs(rt)
+        still_open = any(l.status in self._OPENISH for l in rt.legs)
+        if rt.status in (
+            PortfolioStatus.ACTIVE,
+            PortfolioStatus.EXECUTING,
+            PortfolioStatus.MONITORING,
+        ):
+            if still_open:
+                # Resume monitoring — fills, entry premiums and SL baselines are
+                # intact, so Tgt/SL exit criteria keep working.
+                if rt.status == PortfolioStatus.EXECUTING:
+                    rt.status = PortfolioStatus.ACTIVE
+                self._note(rt, 
+                    "Restored after restart — monitoring resumed, PnL & exits intact"
+                )
+            else:
+                rt.status = (
+                    PortfolioStatus.COMPLETED
+                    if any(l.status == LegStatus.COMPLETED for l in rt.legs)
+                    else PortfolioStatus.DISABLED
+                )
+                rt.completed_at = rt.completed_at or self.now()
+                self._note(rt, 
+                    "Restored after restart — no open contracts (expired or closed)"
+                )
+        elif rt.status == PortfolioStatus.WAITING_REENTRY:
+            rt.status = PortfolioStatus.ACTIVE if still_open else PortfolioStatus.DISABLED
+
+    def stop(self) -> None:
+        self._running = False
+        self.persist()
+        from app.brokers.runtime import runtime
+
+        try:
+            runtime.market.stop()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ CRUD
+    def create_portfolio(self, config: PortfolioConfig, *, apply_defaults: bool = True) -> PortfolioRuntime:
+        with self._lock:
+            # Builder/API payloads already carry explicit leg On Target / On SL —
+            # only fill tag defaults when legs are empty (predefined template).
+            has_legs = bool(config.legs)
+            if apply_defaults:
+                config = self.apply_group_defaults_to_config(
+                    config, overwrite_legs=not has_legs
+                )
+            if not config.legs and config.predefined_strategy:
+                config.legs = build_strategy_legs(config.predefined_strategy, config.default_lots)
+                # re-apply leg-level defaults after strategy legs built
+                if apply_defaults:
+                    config = self.apply_group_defaults_to_config(
+                        config, overwrite_legs=True
+                    )
+            if not config.expiry:
+                exps = instrument_master.expiries(config.symbol)
+                config.expiry = exps[0] if exps else date.today()
+            for i, leg in enumerate(config.legs, start=1):
+                leg.id = i
+                if not leg.expiry:
+                    leg.expiry = config.expiry
+                if not leg.lots:
+                    leg.lots = config.default_lots
+            rt = PortfolioRuntime(config=config, status=PortfolioStatus.DISABLED)
+            rt.legs = [LegRuntime(config=leg, status=LegStatus.IDLE if leg.idle else LegStatus.PENDING) for leg in config.legs]
+            self.portfolios[config.id] = rt
+            self._refresh_values(rt)
+        self.persist()
+        return rt
+
+    def update_portfolio(self, config: PortfolioConfig, *, allow_active: bool = False) -> PortfolioRuntime:
+        with self._lock:
+            existing = self.portfolios.get(config.id)
+            if not existing:
+                return self.create_portfolio(config)
+            if existing.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING, PortfolioStatus.MONITORING):
+                if not allow_active:
+                    existing.config.name = config.name or existing.config.name
+                    existing.config.strategy_tag = config.strategy_tag or existing.config.strategy_tag
+                    existing.config.default_lots = config.default_lots or existing.config.default_lots
+                    self.persist()
+                    raise ValueError(
+                        "Portfolio is running — use Running Adjust (add/exit qty, add/delete legs) "
+                        "or SqOff/Complete first to rewrite the full template"
+                    )
+            for i, leg in enumerate(config.legs, start=1):
+                leg.id = i
+                if not leg.expiry:
+                    leg.expiry = config.expiry
+            rt = PortfolioRuntime(config=config, status=existing.status)
+            rt.legs = [
+                LegRuntime(config=leg, status=LegStatus.IDLE if leg.idle else LegStatus.PENDING)
+                for leg in config.legs
+            ]
+            self.portfolios[config.id] = rt
+            self._refresh_values(rt)
+        self.persist()
+        return rt
+
+    def delete_portfolio(self, pid: str) -> bool:
+        with self._lock:
+            rt = self.portfolios.get(pid)
+            if not rt:
+                return False
+            if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
+                raise ValueError("Square off or complete portfolio before delete")
+            del self.portfolios[pid]
+        self.persist()
+        return True
+
+    def list_portfolios(self) -> list[PortfolioRuntime]:
+        with self._lock:
+            for rt in self.portfolios.values():
+                self._refresh_values(rt)
+            return list(self.portfolios.values())
+
+    def get_portfolio(self, pid: str) -> Optional[PortfolioRuntime]:
+        with self._lock:
+            rt = self.portfolios.get(pid)
+            if rt:
+                self._refresh_values(rt)
+            return rt
+
+    def apply_group_defaults_to_config(
+        self, config: PortfolioConfig, *, overwrite_legs: bool = True
+    ) -> PortfolioConfig:
+        """Cascade strategy-tag group defaults onto a portfolio config (in place).
+
+        When overwrite_legs is False (builder save with explicit legs), portfolio-level
+        tag fields still apply only for unset/empty combined settings — leg On Target /
+        On SL / Tgt / SL from the client are preserved.
+        """
+        from datetime import time as time_cls
+
+        from app.core.enums import (
+            LegsExecution,
+            MonitoringType,
+            OnAction,
+            OnLegFail,
+            OnSLActionOn,
+            OnTargetActionOn,
+            OrderSlicing,
+            OrderType,
+            PortfolioExecutionMode,
+            PriceType,
+            Product,
+            StrikeSelection,
+            TargetSLType,
+            UnderlyingType,
+        )
+
+        tag = self.strategies.get(config.strategy_tag)
+        if not tag or not tag.defaults:
+            return config
+        d = tag.defaults
+        data = d.model_dump(exclude_none=True)
+        if not data:
+            return config
+
+        def _parse_time(s: str):
+            parts = [int(x) for x in str(s).split(":")]
+            while len(parts) < 3:
+                parts.append(0)
+            return time_cls(parts[0], parts[1], parts[2])
+
+        def _enum(enum_cls, value):
+            if value is None:
+                return None
+            if isinstance(value, enum_cls):
+                return value
+            try:
+                return enum_cls(value)
+            except Exception:
+                # try by name
+                try:
+                    return enum_cls[str(value)]
+                except Exception:
+                    return value
+
+        if "product" in data:
+            config.product = _enum(Product, data["product"])
+        if "legs_execution" in data:
+            config.legs_execution = _enum(LegsExecution, data["legs_execution"])
+        if "on_leg_fail" in data:
+            config.on_leg_fail = _enum(OnLegFail, data["on_leg_fail"])
+        if "strike_selection" in data:
+            config.strike_selection = _enum(StrikeSelection, data["strike_selection"])
+        if "underlying" in data:
+            config.underlying = _enum(UnderlyingType, data["underlying"])
+        if "price_type" in data:
+            config.price_type = _enum(PriceType, data["price_type"])
+
+        for bool_key in (
+            "buy_trades_first",
+            "tgt_sl_on_per_lot",
+            "move_sl_to_cost",
+            "positional",
+            "allow_far_strikes",
+            "implied_future",
+            "premium_greek_legs",
+            "leg_sl_at_broker",
+            "trail_sl_only_after_move_to_cost",
+        ):
+            if bool_key in data:
+                setattr(config, bool_key, bool(data[bool_key]))
+        if "default_lots" in data:
+            config.default_lots = int(data["default_lots"])
+        if "start_time" in data:
+            config.start_time = _parse_time(data["start_time"])
+        if "end_time" in data:
+            config.end_time = _parse_time(data["end_time"])
+        if "sqoff_time" in data:
+            config.sqoff_time = _parse_time(data["sqoff_time"])
+
+        if "entry_order_type" in data:
+            config.entry.order_type = _enum(OrderType, data["entry_order_type"])
+        if "exit_order_type" in data:
+            config.exit.order_type = _enum(OrderType, data["exit_order_type"])
+        if "execution_mode" in data:
+            config.entry.execution_mode = _enum(PortfolioExecutionMode, data["execution_mode"])
+        if "exit_sell_trades_first" in data:
+            config.exit.exit_sell_trades_first = bool(data["exit_sell_trades_first"])
+        if "on_complete_reexecute" in data:
+            config.exit.on_complete_reexecute = bool(data["on_complete_reexecute"])
+
+        if "combined_target_type" in data:
+            config.combined_target.target_type = _enum(TargetSLType, data["combined_target_type"])
+        if "combined_target_value" in data:
+            config.combined_target.target_value = data["combined_target_value"]
+        if "combined_on_target" in data:
+            config.combined_target.on_target = _enum(OnAction, data["combined_on_target"])
+        if "combined_sl_type" in data:
+            config.combined_sl.sl_type = _enum(TargetSLType, data["combined_sl_type"])
+        if "combined_sl_value" in data:
+            config.combined_sl.sl_value = data["combined_sl_value"]
+        if "combined_on_sl" in data:
+            config.combined_sl.on_sl = _enum(OnAction, data["combined_on_sl"])
+
+        if "combined_wait_and_trade" in data:
+            config.extra.combined_wait_and_trade = data["combined_wait_and_trade"]
+        if "force_other_legs_on_wt" in data:
+            config.extra.force_other_legs_on_wt = bool(data["force_other_legs_on_wt"])
+        if "range_breakout_enabled" in data:
+            config.range_breakout.enabled = bool(data["range_breakout_enabled"])
+        if "dynamic_hedge_enabled" in data:
+            config.dynamic_hedge.enabled = bool(data["dynamic_hedge_enabled"])
+        if "hedge_min_distance" in data:
+            config.dynamic_hedge.min_hedge_distance = int(data["hedge_min_distance"])
+        if "hedge_max_distance" in data:
+            config.dynamic_hedge.max_hedge_distance = int(data["hedge_max_distance"])
+        if "hedge_max_premium" in data:
+            config.dynamic_hedge.max_premium = float(data["hedge_max_premium"])
+        if "hedge_unsatisfied_action" in data:
+            config.dynamic_hedge.unsatisfied_action = data["hedge_unsatisfied_action"]
+        if "execute_legs_delay_seconds" in data:
+            config.other.execute_legs_delay_seconds = float(data["execute_legs_delay_seconds"])
+        if "reexecute_count" in data:
+            config.other.reexecute_count = int(data["reexecute_count"])
+        if "order_slicing" in data:
+            config.other.order_slicing = _enum(OrderSlicing, data["order_slicing"])
+        if "trail_wait_and_trade" in data:
+            config.other.trail_wait_and_trade = bool(data["trail_wait_and_trade"])
+        if "straddle_width_multiplier" in data and data["straddle_width_multiplier"] is not None:
+            config.other.straddle_width_multiplier = float(data["straddle_width_multiplier"])
+        if "delay_between_legs_seconds" in data:
+            config.other.delay_between_legs_seconds = float(data["delay_between_legs_seconds"])
+        if "on_target_action_on" in data:
+            config.other.on_target_action_on = _enum(OnTargetActionOn, data["on_target_action_on"])
+        if "on_sl_action_on" in data:
+            config.other.on_sl_action_on = _enum(OnSLActionOn, data["on_sl_action_on"])
+        if "portfolio_reexec_safety_seconds" in data:
+            config.other.portfolio_reexec_safety_seconds = float(data["portfolio_reexec_safety_seconds"])
+        if "leg_reexec_safety_seconds" in data:
+            config.other.leg_reexec_safety_seconds = float(data["leg_reexec_safety_seconds"])
+        if "leg_tgt_monitoring" in data:
+            config.other.leg_tgt_monitoring = _enum(MonitoringType, data["leg_tgt_monitoring"])
+        if "leg_sl_monitoring" in data:
+            config.other.leg_sl_monitoring = _enum(MonitoringType, data["leg_sl_monitoring"])
+        if "combined_monitoring" in data:
+            config.other.combined_monitoring = _enum(MonitoringType, data["combined_monitoring"])
+
+        if overwrite_legs:
+            for leg in config.legs:
+                if "target_type" in data:
+                    leg.target_type = _enum(TargetSLType, data["target_type"])
+                if "target_value" in data:
+                    leg.target_value = data["target_value"]
+                if "sl_type" in data:
+                    leg.sl_type = _enum(TargetSLType, data["sl_type"])
+                if "sl_value" in data:
+                    leg.sl_value = data["sl_value"]
+                if "on_target" in data:
+                    leg.on_target = _enum(OnAction, data["on_target"])
+                if "on_sl" in data:
+                    leg.on_sl = _enum(OnAction, data["on_sl"])
+                if "default_lots" in data:
+                    leg.lots = int(data["default_lots"])
+                if "leg_wait_and_trade" in data and not leg.hedge_required:
+                    leg.wait_and_trade = data["leg_wait_and_trade"] or None
+                if data.get("dynamic_hedge_enabled"):
+                    # mark far OTM buys as needing hedge resolution when tag enables hedge
+                    pass
+        return config
+
+    def apply_tag_defaults_to_group(self, tag_name: str) -> list[str]:
+        """Push group defaults onto every non-active portfolio with this strategy tag."""
+        updated: list[str] = []
+        with self._lock:
+            tag = self.strategies.get(tag_name)
+            if not tag:
+                raise ValueError(f"Unknown strategy tag {tag_name}")
+            for rt in list(self.portfolios.values()):
+                if rt.config.strategy_tag != tag_name:
+                    continue
+                if rt.status in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                ):
+                    continue
+                cfg = rt.config.model_copy(deep=True)
+                cfg = self.apply_group_defaults_to_config(cfg, overwrite_legs=True)
+                self.portfolios[cfg.id] = PortfolioRuntime(
+                    config=cfg,
+                    status=rt.status,
+                    legs=[
+                        LegRuntime(
+                            config=leg,
+                            status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
+                        )
+                        for leg in cfg.legs
+                    ],
+                )
+                updated.append(cfg.id)
+        return updated
+
+    def clone_portfolio(
+        self,
+        pid: str,
+        *,
+        symbol: str | None = None,
+        name: str | None = None,
+        strategy_tag: str | None = None,
+        apply_group_defaults: bool = True,
+    ) -> PortfolioRuntime:
+        src = self.get_portfolio(pid)
+        if not src:
+            raise ValueError("Portfolio not found")
+        cfg = src.config.model_copy(deep=True)
+        from app.models.schemas import _id
+
+        cfg.id = _id()
+        cfg.name = name or f"{src.config.name} (clone)"
+        if strategy_tag:
+            cfg.strategy_tag = strategy_tag
+        if symbol and symbol != cfg.symbol:
+            cfg.symbol = symbol
+            meta = UNDERLYINGS.get(symbol)
+            if meta:
+                cfg.exchange = meta["exchange"]
+            exps = instrument_master.expiries(symbol)
+            if not exps:
+                try:
+                    from app.market.live_instruments import live_instruments
+
+                    if live_instruments.loaded:
+                        exps = live_instruments.expiries(symbol)
+                except Exception:
+                    pass
+            if exps:
+                cfg.expiry = exps[0]
+                for leg in cfg.legs:
+                    leg.expiry = cfg.expiry
+        return self.create_portfolio(cfg, apply_defaults=apply_group_defaults)
+
+    # ------------------------------------------------------------------ actions
+    def enable(self, pid: str) -> PortfolioRuntime:
+        rt = self._require(pid)
+        cfg = rt.config
+        if cfg.entry.execution_mode == PortfolioExecutionMode.MANUAL:
+            return self.execute(pid, manual=True)
+        rt.status = PortfolioStatus.MONITORING
+        self._note(rt, f"Monitoring for {cfg.entry.execution_mode.value}")
+        return rt
+
+    def disable(self, pid: str) -> PortfolioRuntime:
+        rt = self._require(pid)
+        if rt.status == PortfolioStatus.ACTIVE:
+            raise ValueError("Active portfolio — use square-off or mark completed")
+        rt.status = PortfolioStatus.DISABLED
+        return rt
+
+    def execute(self, pid: str, manual: bool = False) -> PortfolioRuntime:
+        with self._lock:
+            rt = self._require(pid)
+            if "_REX" in rt.config.name and not rt.config.name.endswith("_REX"):
+                pass  # allow
+            now = self.now()
+            # Manual/API Execute always allowed (testing); scheduled runs respect run_on_days
+            if not manual and not self._day_allowed(rt.config, now):
+                self._note(rt, "Not scheduled to run today", level="err", kind="fail")
+                rt.status = PortfolioStatus.FAILED
+                self.persist()
+                return rt
+
+            if not self._check_gap_conditions(rt):
+                rt.status = PortfolioStatus.FAILED
+                self._note(rt, "Gap / day-open conditions failed", level="err", kind="fail")
+                self.persist()
+                return rt
+
+            rt.status = PortfolioStatus.EXECUTING
+            rt.started_at = now
+            rt.last_execution_time = now
+            self._resolve_strikes(rt)
+            self._apply_straddle_width(rt)
+
+            if not self._premium_gap_ok(rt):
+                rt.status = PortfolioStatus.MONITORING
+                self._note(rt, "Premium gap condition not met — monitoring")
+                self.persist()
+                return rt
+
+            # Combined wait & trade — do not place until combined premium crosses WT level
+            if rt.config.extra.combined_wait_and_trade and not rt.config.range_breakout.enabled:
+                self._setup_combined_wt(rt)
+                if getattr(rt, "_combined_wt", None) is not None:
+                    rt.status = PortfolioStatus.MONITORING
+                    self._note(rt, 
+                        f"Combined W&T armed @ {rt._combined_wt} — waiting before entry"
+                    )
+                    self.persist()
+                    return rt
+
+            # Range breakout setup
+            if rt.config.range_breakout.enabled:
+                self._setup_range_breakout(rt)
+                rt.status = PortfolioStatus.MONITORING
+                self._note(rt, "Range breakout armed")
+                self.persist()
+                return rt
+
+            self._place_entry_legs(rt)
+            self.persist()
+            return rt
+
+    def square_off(self, pid: str, reason: str = "Manual") -> PortfolioRuntime:
+        with self._lock:
+            rt = self._require(pid)
+            self._square_off_portfolio(rt, reason)
+            self.persist()
+            return rt
+
+    def mark_completed(self, pid: str) -> PortfolioRuntime:
+        rt = self._require(pid)
+        rt.status = PortfolioStatus.COMPLETED
+        rt.completed_at = self.now()
+        self._note(rt, "Marked completed — monitoring stopped")
+        self.persist()
+        return rt
+
+    def reset_portfolio(self, pid: str) -> PortfolioRuntime:
+        rt = self._require(pid)
+        if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
+            raise ValueError("Cannot reset active portfolio")
+        cfg = rt.config
+        new_rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.DISABLED)
+        new_rt.legs = [
+            LegRuntime(config=leg, status=LegStatus.IDLE if leg.idle else LegStatus.PENDING)
+            for leg in cfg.legs
+        ]
+        self.portfolios[pid] = new_rt
+        self._refresh_values(new_rt)
+        self._note(new_rt, "Portfolio reset")
+        self.persist()
+        return new_rt
+
+    def strategy_square_off(self, tag: str) -> list[str]:
+        done = []
+        with self._lock:
+            for rt in self.portfolios.values():
+                if rt.config.strategy_tag == tag and rt.status in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                ):
+                    self._square_off_portfolio(rt, f"Strategy SqOff ({tag})")
+                    done.append(rt.config.id)
+        return done
+
+    def user_square_off(self, user_id: str = "SIMULATOR") -> list[str]:
+        # Simulator has single user — sqoff all MIS (and NRML if configured)
+        done = []
+        with self._lock:
+            for rt in list(self.portfolios.values()):
+                if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
+                    self._square_off_portfolio(rt, f"User SqOff ({user_id})")
+                    done.append(rt.config.id)
+        return done
+
+    def part_entry_exit(self, portfolio_id: str, leg_id: Optional[int], value: str, action: str) -> PortfolioRuntime:
+        with self._lock:
+            rt = self._require(portfolio_id)
+            legs = rt.legs if leg_id is None else [l for l in rt.legs if l.config.id == leg_id]
+            lot_size = instrument_master.lot_size(rt.config.symbol)
+            for leg in legs:
+                if action == "entry":
+                    # Allow add-qty on open legs, or (re)enter pending/idle
+                    if leg.status not in (
+                        LegStatus.OPEN,
+                        LegStatus.PARTIAL,
+                        LegStatus.PENDING,
+                        LegStatus.IDLE,
+                    ):
+                        continue
+                else:
+                    if leg.status not in (LegStatus.OPEN, LegStatus.PARTIAL):
+                        continue
+                qty = self._calc_part_qty(leg, value, action, lot_size)
+                if qty <= 0:
+                    continue
+                if action == "exit":
+                    self._exit_leg(rt, leg, qty=qty, reason="PartExit")
+                else:
+                    self._enter_leg(rt, leg, qty_override=qty, part_entry=True)
+            # Auto-commit adjusted qty so Tgt/SL math tracks the real book
+            self._sync_lots_to_filled(rt)
+            self.persist()
+            return rt
+
+    def _sync_lots_to_filled(self, rt: PortfolioRuntime) -> None:
+        """Align leg.config.lots (used by value/Greeks/monetary Tgt-SL math) to
+        the actually filled qty, and re-baseline the combined entry premium to
+        the adjusted book's average entries."""
+        lot = max(1, int(instrument_master.lot_size(rt.config.symbol) or 1))
+        changed = []
+        entry_cp = 0.0
+        entry_legs = 0
+        for leg in rt.legs:
+            if leg.status in (LegStatus.OPEN, LegStatus.PARTIAL) and leg.filled_qty:
+                new_lots = max(1, round(leg.filled_qty / lot))
+                if new_lots != leg.config.lots:
+                    changed.append(f"L{leg.config.id} {leg.config.lots}→{new_lots} lots")
+                    leg.config.lots = new_lots
+            if (
+                leg.status in (LegStatus.OPEN, LegStatus.PARTIAL)
+                and leg.avg_entry_price
+            ):
+                entry_cp += signed_premium(
+                    leg.config.transaction.value, leg.avg_entry_price, 1
+                )
+                entry_legs += 1
+        if entry_legs and rt.status in (
+            PortfolioStatus.ACTIVE,
+            PortfolioStatus.EXECUTING,
+            PortfolioStatus.MONITORING,
+        ):
+            rt.entry_combined_premium = round(entry_cp, 2)
+        if changed:
+            self._note(rt, "Adjusted qty saved: " + ", ".join(changed))
+        self._refresh_values(rt)
+
+    def sync_adjusted_qty(self, pid: str) -> PortfolioRuntime:
+        """Save Adjust — commit adjusted quantities into the running config."""
+        with self._lock:
+            rt = self._require(pid)
+            self._sync_lots_to_filled(rt)
+            self.persist()
+            return rt
+
+    def reexecute(self, pid: str) -> PortfolioRuntime:
+        """Clone the portfolio and execute the clone — never disturbs the source book.
+
+        The running/completed original keeps its legs, fills, and PnL. A fresh
+        copy named <name>_RE<n> is created and punched immediately.
+        """
+        import re as _re
+
+        with self._lock:
+            rt = self._require(pid)
+            base = _re.sub(r"(?: \(clone\))?(_RE\d+)?$", "", rt.config.name or "Portfolio")
+            existing = {p.config.name for p in self.portfolios.values()}
+            n = 1
+            while f"{base}_RE{n}" in existing:
+                n += 1
+            new_name = f"{base}_RE{n}"
+        new_rt = self.clone_portfolio(pid, name=new_name, apply_group_defaults=False)
+        return self.execute(new_rt.config.id, manual=True)
+
+    def add_leg_running(self, pid: str, leg_cfg: "LegConfig", *, enter: bool = True) -> PortfolioRuntime:
+        """Append a leg to a live portfolio and optionally enter it now."""
+        with self._lock:
+            rt = self._require(pid)
+            if rt.status not in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+                PortfolioStatus.DISABLED,
+            ):
+                raise ValueError("Can only add legs to active/disabled portfolios")
+            new_id = max((l.config.id for l in rt.legs), default=0) + 1
+            leg_cfg.id = new_id
+            if not leg_cfg.expiry:
+                leg_cfg.expiry = rt.config.expiry
+            if not leg_cfg.lots:
+                leg_cfg.lots = rt.config.default_lots
+            rt.config.legs.append(leg_cfg)
+            leg = LegRuntime(
+                config=leg_cfg,
+                status=LegStatus.IDLE if leg_cfg.idle else LegStatus.PENDING,
+            )
+            rt.legs.append(leg)
+            if enter and not leg_cfg.idle and rt.status in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+            ):
+                self._resolve_leg_strike(rt, leg)
+                self._enter_leg(rt, leg)
+            self._note(rt, f"Added leg {new_id} {leg_cfg.transaction.value} {leg_cfg.option_type.value}")
+            self._sync_lots_to_filled(rt)
+            self.persist()
+            return rt
+
+    def delete_leg_running(self, pid: str, leg_id: int, *, exit_first: bool = True) -> PortfolioRuntime:
+        """Exit (optional) and remove a leg from a running portfolio."""
+        with self._lock:
+            rt = self._require(pid)
+            leg = next((l for l in rt.legs if l.config.id == leg_id), None)
+            if not leg:
+                raise ValueError(f"Leg {leg_id} not found")
+            if exit_first and leg.status in (LegStatus.OPEN, LegStatus.PARTIAL):
+                self._exit_leg(rt, leg, reason="DeleteLeg")
+            rt.legs = [l for l in rt.legs if l.config.id != leg_id]
+            rt.config.legs = [c for c in rt.config.legs if c.id != leg_id]
+            # re-number kept for display stability — keep original ids
+            self._note(rt, f"Deleted leg {leg_id}")
+            self._sync_lots_to_filled(rt)
+            self.persist()
+            return rt
+
+    def apply_predefined(self, pid: str, strategy_name: str) -> PortfolioRuntime:
+        from app.core.enums import PredefinedStrategy
+
+        rt = self._require(pid)
+        strategy = PredefinedStrategy(strategy_name)
+        rt.config.predefined_strategy = strategy
+        rt.config.legs = build_strategy_legs(strategy, rt.config.default_lots)
+        for i, leg in enumerate(rt.config.legs, start=1):
+            leg.id = i
+            leg.expiry = rt.config.expiry
+        rt.legs = [
+            LegRuntime(config=leg, status=LegStatus.IDLE if leg.idle else LegStatus.PENDING)
+            for leg in rt.config.legs
+        ]
+        self._refresh_values(rt)
+        return rt
+
+    # ------------------------------------------------------------------ monitor loop
+    _last_persist_mono = 0.0
+    _last_seen_ist_date: Optional[date] = None
+
+    def _monitor_loop(self) -> None:
+        while self._running:
+            try:
+                with self._lock:
+                    for rt in list(self.portfolios.values()):
+                        try:
+                            self._tick_portfolio(rt)
+                            self._watch_book_changes(rt)
+                        except Exception as exc:
+                            logger.exception("tick error %s: %s", rt.config.id, exc)
+                            self._note(rt, f"Error: {exc}", level="err")
+                    self._tick_strategy_limits()
+                    self._tick_user_limits()
+                    self._tick_day_rollover()
+                self._record_pnl_tick()
+                # Continuous memory: snapshot the live book every ~15s so a
+                # crash/deploy never loses fills, PnL baselines, or Tgt/SL state
+                if time.monotonic() - self._last_persist_mono > 15.0:
+                    self._last_persist_mono = time.monotonic()
+                    self.persist()
+            except Exception:
+                logger.exception("monitor loop error")
+            time.sleep(0.35)
+
+    def _tick_day_rollover(self) -> None:
+        """Once per new IST day: close expired contracts, complete emptied books.
+
+        Positional portfolios carry across days (sqoff-time already skips them);
+        expired legs are settled by the exchange and must not be carried.
+        """
+        today = self.now().date()
+        if self._last_seen_ist_date == today:
+            return
+        first_run = self._last_seen_ist_date is None
+        self._last_seen_ist_date = today
+        if first_run:
+            return
+        for rt in self.portfolios.values():
+            if not self._sweep_expired_legs(rt):
+                continue
+            still_open = any(l.status in self._OPENISH for l in rt.legs)
+            if not still_open and rt.status in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+            ):
+                rt.status = PortfolioStatus.COMPLETED
+                rt.completed_at = self.now()
+                self._note(rt, "Day rollover — all contracts expired, book closed")
+
+    _PNL_SESSION_START = dtime(9, 15)
+    _PNL_SESSION_END = dtime(15, 40)
+    _pnl_last_sample = 0.0
+
+    def _record_pnl_tick(self) -> None:
+        """Server-side MTM memory: append broker Net PnL every ~3s during session.
+
+        Survives browser refresh/deploys — the UI hydrates the chart from disk.
+        """
+        now_mono = time.monotonic()
+        if now_mono - self._pnl_last_sample < 3.0:
+            return
+        ist = now_ist()
+        t = ist.time()
+        if t < self._PNL_SESSION_START or t > self._PNL_SESSION_END:
+            return
+        self._pnl_last_sample = now_mono
+        try:
+            positions = broker.list_positions()
+            pnl = round(sum(float(p.pnl or 0) for p in positions), 2)
+            if not positions:
+                return
+            from app.storage.portfolio_store import append_pnl_tick
+
+            append_pnl_tick(
+                ist.strftime("%Y-%m-%d"),
+                {
+                    "t": ist.isoformat(timespec="seconds"),
+                    "ts": int(time.time() * 1000),
+                    "minute": round(t.hour * 60 + t.minute + t.second / 60.0, 3),
+                    "pnl": pnl,
+                },
+            )
+        except Exception as exc:
+            logger.debug("pnl tick failed: %s", exc)
+
+    def _tick_portfolio(self, rt: PortfolioRuntime) -> None:
+        if rt.status in (
+            PortfolioStatus.DISABLED,
+            PortfolioStatus.DRAFT,
+            PortfolioStatus.COMPLETED,
+            PortfolioStatus.SQUARED_OFF,
+            PortfolioStatus.FAILED,
+        ):
+            return
+
+        now = self.now()
+        cfg = rt.config
+        self._refresh_values(rt)
+
+        # SqOff time (IST via self.now()). Do not instant-kill portfolios that were
+        # manually fired at/after sqoff today — needed for SIM / after-hours testing.
+        if cfg.sqoff_time and cfg.sqoff_time not in (dtime(0, 0), dtime(23, 59, 59)):
+            if now.time() >= cfg.sqoff_time and rt.status in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+            ):
+                positional_hold = cfg.positional and not (
+                    cfg.expiry and now.date() >= cfg.expiry
+                )
+                started = rt.started_at
+                after_hours_entry = bool(
+                    started
+                    and started.date() == now.date()
+                    and started.time() >= cfg.sqoff_time
+                )
+                if not positional_hold and not after_hours_entry:
+                    self._square_off_portfolio(rt, "SqOff Time")
+                    return
+
+        if rt.status == PortfolioStatus.MONITORING:
+            self._tick_monitoring_entry(rt, now)
+            return
+
+        if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
+            # pending wait & trade / range / start time legs
+            for leg in rt.legs:
+                if leg.status == LegStatus.WAIT_AND_TRADE:
+                    self._check_wait_and_trade(rt, leg)
+                elif leg.status == LegStatus.RANGE_BREAKOUT:
+                    self._check_range_breakout(rt, leg)
+                elif leg.status == LegStatus.IDLE and leg.config.start_time:
+                    if now.time() >= leg.config.start_time:
+                        self._enter_leg(rt, leg)
+                elif leg.status == LegStatus.REENTRY_WAITING:
+                    self._check_reentry(rt, leg)
+
+            # targets / SL
+            self._monitor_leg_tgt_sl(rt)
+            self._monitor_combined_tgt_sl(rt)
+            self._monitor_ce_pe_pnl(rt)
+
+            # all legs done?
+            open_legs = [l for l in rt.legs if l.status in (LegStatus.OPEN, LegStatus.PARTIAL, LegStatus.WAIT_AND_TRADE, LegStatus.RANGE_BREAKOUT, LegStatus.REENTRY_WAITING, LegStatus.PENDING)]
+            if not open_legs and any(l.status == LegStatus.COMPLETED for l in rt.legs):
+                if cfg.exit.on_complete_reexecute:
+                    self._reexecute_portfolio(rt, "OnComplete")
+                else:
+                    rt.status = PortfolioStatus.COMPLETED
+                    rt.completed_at = now
+                    self._note(rt, "Portfolio completed")
+
+    def _tick_monitoring_entry(self, rt: PortfolioRuntime, now: datetime) -> None:
+        cfg = rt.config
+        mode = cfg.entry.execution_mode
+        t = now.time()
+
+        # Gate new auto entries by run_on_days only — do not fail; wait for an allowed day.
+        # Active portfolios are handled elsewhere and must not be failed on day change.
+        if not self._day_allowed(cfg, now):
+            return
+
+        if cfg.start_time and t < cfg.start_time:
+            return
+        if cfg.end_time and t > cfg.end_time:
+            rt.status = PortfolioStatus.FAILED
+            self._note(rt, "End time reached without entry", level="err", kind="fail")
+            return
+
+        # Combined Wait & Trade — exclusive gate while armed
+        if getattr(rt, "_combined_wt", None) is not None and cfg.extra.combined_wait_and_trade:
+            if self._combined_wt_ready(rt):
+                self._note(rt, f"Combined W&T hit @ {rt._combined_wt}")
+                rt._combined_wt = None  # type: ignore
+                self._place_entry_legs(rt)
+            return
+
+        if cfg.range_breakout.enabled and cfg.range_breakout.range_end_time:
+            if t < cfg.range_breakout.range_end_time:
+                return
+            # arm breakout levels
+            for leg in rt.legs:
+                if leg.status == LegStatus.RANGE_BREAKOUT and leg.trading_symbol:
+                    h, l = market_data.get_leg_range(leg.trading_symbol)
+                    buf_val, buf_kind = parse_value(cfg.range_breakout.range_buffer)
+                    buf = 0.0
+                    if buf_val is not None:
+                        buf = (h * buf_val / 100.0) if buf_kind == "percent" else buf_val
+                    leg.range_high = h + buf
+                    leg.range_low = max(0.05, l - buf)
+                    if leg.config.id in cfg.range_breakout.breakout_not_req_legs or leg.config.breakout_not_required:
+                        self._enter_leg(rt, leg)
+            return
+
+        if mode == PortfolioExecutionMode.START_TIME:
+            if cfg.start_time is None or t >= cfg.start_time:
+                if self._premium_gap_ok(rt):
+                    self._place_entry_legs(rt)
+            return
+
+        if mode == PortfolioExecutionMode.COMBINED_PREMIUM:
+            self._refresh_values(rt)
+            entry = cfg.entry.entry_price
+            if entry is None:
+                return
+            cp = rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots
+            if cp is None:
+                return
+            # better price: for credit (negative) more negative is better; for debit lower is better
+            if self._premium_better_or_equal(cp, entry):
+                self._place_entry_legs(rt)
+            return
+
+        if mode == PortfolioExecutionMode.COMBINED_PREMIUM_CROSSOVER:
+            self._refresh_values(rt)
+            entry = cfg.entry.entry_price
+            cp = rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots
+            if entry is None or cp is None:
+                return
+            prev = getattr(rt, "_prev_cp", None)
+            rt._prev_cp = cp  # type: ignore
+            if prev is not None and self._crossed(prev, cp, entry):
+                self._place_entry_legs(rt)
+            return
+
+        if mode == PortfolioExecutionMode.UNDERLYING_LEVEL:
+            level = cfg.entry.underlying_level or cfg.entry.entry_price
+            if level is None or rt.underlying_price is None:
+                return
+            prev = getattr(rt, "_prev_ul", None)
+            rt._prev_ul = rt.underlying_price  # type: ignore
+            if prev is not None and self._crossed(prev, rt.underlying_price, level):
+                self._place_entry_legs(rt)
+
+    def _combined_wt_ready(self, rt: PortfolioRuntime) -> bool:
+        wt = getattr(rt, "_combined_wt", None)
+        if wt is None:
+            return True
+        self._refresh_values(rt)
+        cp = rt.value_per_lot if rt.config.tgt_sl_on_per_lot else rt.value_all_lots
+        if cp is None:
+            return False
+        prev = getattr(rt, "_prev_combined_cp", None)
+        rt._prev_combined_cp = cp  # type: ignore
+        if prev is None:
+            return False
+        return self._crossed(prev, cp, float(wt))
+
+    # ------------------------------------------------------------------ entry
+    def _place_entry_legs(self, rt: PortfolioRuntime) -> None:
+        cfg = rt.config
+        rt.status = PortfolioStatus.EXECUTING
+
+        # Qty by exposure
+        lots_mult = 1
+        if cfg.qty_by_exposure and rt.value_per_lot:
+            lot_size = instrument_master.lot_size(cfg.symbol)
+            premium_abs = abs(rt.value_per_lot) * lot_size
+            if premium_abs > 0:
+                lots_mult = max(1, round(cfg.qty_by_exposure / premium_abs))
+            if cfg.max_lots:
+                lots_mult = min(lots_mult, cfg.max_lots)
+            for leg in rt.legs:
+                leg.config.lots = (leg.config.lots or cfg.default_lots) * lots_mult // max(leg.config.lots or 1, 1)
+                # simpler: set lots
+                leg.config.lots = lots_mult
+
+        user_mult = self.users.get("SIMULATOR")
+        multiplier = user_mult.qty_multiplier if user_mult else 1.0
+
+        legs = [l for l in rt.legs if not l.config.idle and l.status in (LegStatus.PENDING, LegStatus.IDLE)]
+        if cfg.buy_trades_first:
+            legs = sorted(legs, key=lambda l: 0 if l.config.transaction == TransactionType.BUY else 1)
+
+        placed = []
+        failed = False
+
+        for idx, leg in enumerate(legs):
+            if cfg.other.delay_between_legs_seconds and idx > 0:
+                time.sleep(min(cfg.other.delay_between_legs_seconds, 2.0))
+
+            # Sell hold after buys
+            if (
+                cfg.buy_trades_first
+                and leg.config.transaction == TransactionType.SELL
+                and any(p.config.transaction == TransactionType.BUY for p in placed)
+            ):
+                time.sleep(1.0)
+
+            if leg.config.wait_and_trade:
+                price = self._leg_price(rt, leg)
+                leg.wait_and_trade_price = wait_and_trade_price(price, leg.config.wait_and_trade)
+                leg.status = LegStatus.WAIT_AND_TRADE
+                leg.notes.append(f"W&T armed at {leg.wait_and_trade_price}")
+                continue
+
+            ok = self._enter_leg(rt, leg, qty_multiplier=multiplier)
+            if ok:
+                placed.append(leg)
+            else:
+                failed = True
+                if cfg.on_leg_fail == OnLegFail.EXIT_PLACED_LEGS:
+                    for p in placed:
+                        self._exit_leg(rt, p, reason="LegFailRollback")
+                    rt.status = PortfolioStatus.FAILED
+                    self._note(
+                        rt,
+                        "Leg failed — exited placed legs",
+                        level="err",
+                        kind="fail",
+                        extra={
+                            "failure_reason": "Leg failed — exited placed legs",
+                            "rejected_legs": [
+                                {
+                                    "leg_id": l.config.id,
+                                    "status": l.status.value if hasattr(l.status, "value") else str(l.status),
+                                    "notes": list(l.notes or [])[-5:],
+                                    "trading_symbol": l.trading_symbol,
+                                }
+                                for l in rt.legs
+                                if l.status == LegStatus.REJECTED
+                                or (
+                                    l.notes
+                                    and any(
+                                        "fail" in str(n).lower() or "reject" in str(n).lower()
+                                        for n in l.notes
+                                    )
+                                )
+                            ],
+                        },
+                    )
+                    return
+                # KeepPlacedLegs — continue
+
+            if cfg.legs_execution == LegsExecution.SEQUENTIAL and not ok:
+                break
+
+        # Dynamic hedges
+        if cfg.dynamic_hedge.enabled:
+            self._add_dynamic_hedges(rt)
+
+        active = [l for l in rt.legs if l.status in (LegStatus.OPEN, LegStatus.WAIT_AND_TRADE, LegStatus.RANGE_BREAKOUT)]
+        if active:
+            rt.status = PortfolioStatus.ACTIVE
+            rt.entry_combined_premium = rt.value_per_lot
+            self._note(rt, "Portfolio active")
+        elif not failed:
+            rt.status = PortfolioStatus.ACTIVE
+            self._note(rt, "Entry submitted")
+
+    def _enter_leg(
+        self,
+        rt: PortfolioRuntime,
+        leg: LegRuntime,
+        qty_override: int | None = None,
+        qty_multiplier: float = 1.0,
+        part_entry: bool = False,
+    ) -> bool:
+        cfg = rt.config
+        if not leg.resolved_strike and leg.config.option_type != OptionType.FUT:
+            self._resolve_leg_strike(rt, leg)
+        if not leg.trading_symbol:
+            exp = leg.config.expiry or cfg.expiry or date.today()
+            if leg.config.option_type == OptionType.FUT:
+                leg.trading_symbol = trading_symbol(cfg.symbol, exp, None, OptionType.FUT)
+            else:
+                leg.trading_symbol = trading_symbol(
+                    cfg.symbol, exp, leg.resolved_strike or 0, leg.config.option_type
+                )
+
+        # spread check
+        q = market_data.quote(leg.trading_symbol, cfg.symbol)
+        if not q:
+            leg.status = LegStatus.REJECTED
+            leg.notes.append("No quote")
+            return False
+        if leg.config.spread_limit is not None:
+            spread = abs(q.ask - q.bid)
+            if spread > leg.config.spread_limit:
+                leg.notes.append(f"Spread {spread} > limit {leg.config.spread_limit}")
+                # wait briefly then retry once
+                time.sleep(0.2)
+                q = market_data.quote(leg.trading_symbol, cfg.symbol) or q
+                if abs(q.ask - q.bid) > leg.config.spread_limit:
+                    leg.status = LegStatus.REJECTED
+                    return False
+
+        from app.market.qty_rules import align_qty, resolve_lot_and_freeze
+
+        iid = None
+        if getattr(leg, "symbol_token", None):
+            try:
+                iid = int(leg.symbol_token)
+            except (TypeError, ValueError):
+                iid = None
+        lot_size, _freeze = resolve_lot_and_freeze(
+            cfg.symbol,
+            trading_symbol=leg.trading_symbol,
+            exchange_instrument_id=iid,
+        )
+        lots = leg.config.lots
+        qty = qty_override if qty_override is not None else int(lots * lot_size * qty_multiplier)
+        qty = align_qty(qty, lot_size)
+        if qty <= 0:
+            leg.notes.append(f"Qty not a multiple of lot size {lot_size}")
+            return False
+
+        # order slicing (lot multiples, capped by freeze)
+        slices = self._slice_qty(rt, qty, lot_size)
+        if not slices:
+            leg.notes.append(f"No legal order slices for qty={qty} lot={lot_size}")
+            return False
+        filled_total = 0
+        avg_sum = 0.0
+
+        for i, slice_qty in enumerate(slices):
+            if i > 0:
+                time.sleep(min(cfg.other.slicing_wait_seconds, 2.0))
+            price = self._price_for_order(rt, leg, q, is_entry=True)
+            order = Order(
+                portfolio_id=cfg.id,
+                portfolio_name=cfg.name,
+                leg_id=leg.config.id,
+                exchange=cfg.exchange,
+                trading_symbol=leg.trading_symbol,
+                transaction=leg.config.transaction,
+                option_type=leg.config.option_type,
+                product=cfg.product,
+                order_type=cfg.entry.order_type,
+                qty=slice_qty,
+                price=price if cfg.entry.order_type != OrderType.MARKET else None,
+                strategy_tag=cfg.strategy_tag,
+            )
+            filled = broker.place_order(order)
+            leg.order_ids.append(filled.id)
+            if filled.status.value != "COMPLETE":
+                leg.notes.append(f"Order {filled.status}: {filled.message}")
+                if filled.status.value == "REJECTED":
+                    leg.status = LegStatus.REJECTED
+                    return False
+                continue
+            filled_total += filled.filled_qty
+            avg_sum += (filled.avg_price or 0) * filled.filled_qty
+
+        if filled_total <= 0:
+            leg.status = LegStatus.REJECTED
+            return False
+
+        avg = avg_sum / filled_total
+        if part_entry and leg.avg_entry_price and leg.filled_qty:
+            total = leg.filled_qty + filled_total
+            leg.avg_entry_price = ((leg.avg_entry_price * leg.filled_qty) + avg * filled_total) / total
+            leg.filled_qty = total
+            leg.qty = total
+        else:
+            leg.avg_entry_price = avg
+            if leg.original_avg_entry_price is None:
+                leg.original_avg_entry_price = avg
+            leg.filled_qty = filled_total
+            leg.qty = filled_total
+
+        leg.ltp = q.ltp
+        leg.bid = q.bid
+        leg.ask = q.ask
+        leg.entry_underlying = rt.underlying_price
+        leg.entry_time = self.now()
+        leg.status = LegStatus.OPEN
+        leg.remaining_qty = 0
+        self._set_leg_tgt_sl(rt, leg)
+        leg.notes.append(f"Entered @ {leg.avg_entry_price}")
+
+        # Leg SL at broker
+        if cfg.leg_sl_at_broker and leg.sl_price and leg.config.sl_type in (
+            TargetSLType.PREMIUM,
+            TargetSLType.ABSOLUTE_PREMIUM,
+        ):
+            self._place_broker_sl(rt, leg)
+
+        return True
+
+    def _exit_leg(
+        self,
+        rt: PortfolioRuntime,
+        leg: LegRuntime,
+        qty: int | None = None,
+        reason: str = "SqOff",
+        keep_running: bool = False,
+    ) -> bool:
+        if leg.status not in (LegStatus.OPEN, LegStatus.PARTIAL):
+            return False
+        if rt.config.exit.stop_if_no_positions:
+            if not broker.has_open_position(rt.config.id, leg.config.id, leg.trading_symbol or ""):
+                leg.notes.append("No position — skip exit")
+                return False
+
+        from app.market.qty_rules import align_qty, resolve_lot_and_freeze
+
+        iid = None
+        if getattr(leg, "symbol_token", None):
+            try:
+                iid = int(leg.symbol_token)
+            except (TypeError, ValueError):
+                iid = None
+        lot_size, _freeze = resolve_lot_and_freeze(
+            rt.config.symbol,
+            trading_symbol=leg.trading_symbol,
+            exchange_instrument_id=iid,
+        )
+        orig_filled = int(leg.filled_qty or 0)
+        exit_qty = align_qty(qty if qty is not None else orig_filled, lot_size)
+        if exit_qty <= 0:
+            return False
+        if qty is not None:
+            exit_qty = min(exit_qty, align_qty(orig_filled, lot_size) or orig_filled)
+
+        # Cancel broker SL if any
+        if leg.sl_order_id:
+            broker.modify_to_market(leg.sl_order_id)
+
+        txn = (
+            TransactionType.SELL
+            if leg.config.transaction == TransactionType.BUY
+            else TransactionType.BUY
+        )
+
+        # Exit sell trades first handled at portfolio level
+        q = market_data.quote(leg.trading_symbol or "", rt.config.symbol)
+        price = None
+        if rt.config.exit.order_type != OrderType.MARKET and q:
+            # for exit of original buy -> we sell: adjust down; exit of sell -> buy: adjust up
+            is_buy = txn == TransactionType.BUY
+            base = self._select_price(rt.config.price_type, q, is_buy)
+            price = adjust_price(base, rt.config.exit.limit_price_adjust, is_buy)
+
+        slices = self._slice_qty(rt, exit_qty, lot_size)
+        if not slices:
+            leg.notes.append(f"No legal exit slices for qty={exit_qty} lot={lot_size}")
+            return False
+
+        filled_total = 0
+        avg_sum = 0.0
+        last_filled = None
+        for i, slice_qty in enumerate(slices):
+            if i > 0:
+                time.sleep(min(rt.config.other.slicing_wait_seconds, 2.0))
+            order = Order(
+                portfolio_id=rt.config.id,
+                portfolio_name=rt.config.name,
+                leg_id=leg.config.id,
+                exchange=rt.config.exchange,
+                trading_symbol=leg.trading_symbol or "",
+                transaction=txn,
+                option_type=leg.config.option_type,
+                product=rt.config.product,
+                order_type=rt.config.exit.order_type,
+                qty=slice_qty,
+                price=price,
+                strategy_tag=rt.config.strategy_tag,
+                is_exit=True,
+            )
+            filled = broker.place_order(order)
+            last_filled = filled
+            leg.order_ids.append(filled.id)
+            if filled.status.value != "COMPLETE":
+                leg.notes.append(f"Exit pending/rejected: {filled.message}")
+                if filled_total <= 0:
+                    return False
+                break
+            filled_total += filled.filled_qty
+            avg_sum += (filled.avg_price or 0) * filled.filled_qty
+
+        if filled_total <= 0 or last_filled is None:
+            return False
+
+        exit_qty = filled_total
+        filled = last_filled
+        filled.filled_qty = filled_total
+        filled.avg_price = (avg_sum / filled_total) if filled_total else filled.avg_price
+        filled.qty = exit_qty
+
+        leg.exit_price = filled.avg_price
+        leg.exit_time = self.now()
+        # PnL
+        if leg.avg_entry_price is not None and filled.avg_price is not None:
+            if leg.config.transaction == TransactionType.BUY:
+                leg.pnl += (filled.avg_price - leg.avg_entry_price) * exit_qty
+            else:
+                leg.pnl += (leg.avg_entry_price - filled.avg_price) * exit_qty
+
+        if exit_qty < orig_filled:
+            leg.filled_qty = orig_filled - exit_qty
+            leg.status = LegStatus.OPEN
+            leg.notes.append(f"Part exit {exit_qty} @ {filled.avg_price} ({reason})")
+        else:
+            if not keep_running:
+                leg.status = LegStatus.COMPLETED
+                leg.filled_qty = 0
+            leg.notes.append(f"Exited @ {filled.avg_price} ({reason})")
+        return True
+
+    def _square_off_portfolio(self, rt: PortfolioRuntime, reason: str) -> None:
+        legs = [l for l in rt.legs if l.status in (LegStatus.OPEN, LegStatus.PARTIAL)]
+        if rt.config.exit.exit_sell_trades_first:
+            sells = [l for l in legs if l.config.transaction == TransactionType.SELL]
+            buys = [l for l in legs if l.config.transaction == TransactionType.BUY]
+            for l in sells:
+                self._exit_leg(rt, l, reason=reason)
+            if sells and buys:
+                time.sleep(0.3)
+            for l in buys:
+                self._exit_leg(rt, l, reason=reason)
+        else:
+            for l in legs:
+                self._exit_leg(rt, l, reason=reason)
+
+        # cancel waiting legs
+        for l in rt.legs:
+            if l.status in (
+                LegStatus.WAIT_AND_TRADE,
+                LegStatus.RANGE_BREAKOUT,
+                LegStatus.PENDING,
+                LegStatus.REENTRY_WAITING,
+            ):
+                l.status = LegStatus.CANCELLED
+
+        rt.status = PortfolioStatus.SQUARED_OFF
+        rt.completed_at = self.now()
+        self._note(rt, f"Squared off: {reason}")
+
+    # ------------------------------------------------------------------ strikes
+    def _resolve_strikes(self, rt: PortfolioRuntime) -> None:
+        for leg in rt.legs:
+            self._resolve_leg_strike(rt, leg)
+
+    def _resolve_leg_strike(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        cfg = rt.config
+        underlying = self._underlying_price(cfg)
+        rt.underlying_price = underlying
+        exp = leg.config.expiry or cfg.expiry or date.today()
+
+        if leg.config.option_type == OptionType.FUT:
+            leg.trading_symbol = trading_symbol(cfg.symbol, exp, None, OptionType.FUT)
+            leg.resolved_strike = None
+        elif cfg.premium_greek_legs and leg.config.greek_selector.enabled:
+            strike = self._select_greek_strike(rt, leg, underlying)
+            if strike is None:
+                leg.notes.append("Greek/Premium strike selection failed")
+                leg.status = LegStatus.REJECTED
+                return
+            leg.resolved_strike = strike
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
+        elif leg.config.strike is not None and cfg.strike_selection.value != "Relative":
+            leg.resolved_strike = leg.config.strike
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
+        else:
+            rel = leg.config.relative_strike or RelativeStrike.ATM
+            if cfg.implied_future:
+                underlying = self._implied_atm(cfg, underlying)
+            leg.resolved_strike = instrument_master.resolve_relative_strike(
+                cfg.symbol,
+                underlying,
+                rel,
+                leg.config.option_type,
+                cfg.strike_step,
+            )
+            leg.trading_symbol = trading_symbol(
+                cfg.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
+
+        # LIVE: map to Jainam exchangeInstrumentID + real trading symbol
+        self._bind_live_instrument(rt, leg, exp)
+
+    def _bind_live_instrument(self, rt: PortfolioRuntime, leg: LegRuntime, exp: date) -> None:
+        from app.core.settings import get_settings
+
+        if not get_settings().is_live:
+            return
+        try:
+            from app.brokers.jainam_xts import jainam_broker
+            from app.market.live_feed import live_market
+            from app.market.live_instruments import live_instruments
+
+            if not live_instruments.loaded:
+                live_instruments.load()
+            inst = live_instruments.resolve(
+                rt.config.symbol,
+                exp,
+                leg.resolved_strike,
+                leg.config.option_type,
+            )
+            if not inst:
+                leg.notes.append("Live instrument not found in Jainam master")
+                return
+            leg.trading_symbol = inst.trading_symbol
+            leg.symbol_token = str(inst.exchange_instrument_id)
+            if inst.strike is not None:
+                leg.resolved_strike = inst.strike
+            jainam_broker.register_instrument(inst.trading_symbol, inst.exchange_instrument_id)
+            live_market.watch_instruments(
+                [
+                    {
+                        "exchangeSegment": inst.exchange_segment,
+                        "exchangeInstrumentID": inst.exchange_instrument_id,
+                        "tradingSymbol": inst.trading_symbol,
+                    }
+                ]
+            )
+            leg.notes.append(f"Bound live IID={inst.exchange_instrument_id}")
+        except Exception as exc:
+            leg.notes.append(f"Live bind failed: {exc}")
+
+    def _implied_atm(self, cfg: PortfolioConfig, spot: float) -> float:
+        step = instrument_master.strike_step(cfg.symbol, cfg.strike_step)
+        day_atm = atm_strike(market_data.day_open(cfg.symbol), step)
+        exp = cfg.expiry or instrument_master.expiries(cfg.symbol)[0]
+        ce = trading_symbol(cfg.symbol, exp, day_atm, OptionType.CE)
+        pe = trading_symbol(cfg.symbol, exp, day_atm, OptionType.PE)
+        cq = market_data.quote(ce, cfg.symbol)
+        pq = market_data.quote(pe, cfg.symbol)
+        if not cq or not pq:
+            return spot
+        implied = day_atm + cq.ltp - pq.ltp
+        return round_to_strike(implied, step)
+
+    def _select_greek_strike(
+        self, rt: PortfolioRuntime, leg: LegRuntime, underlying: float
+    ) -> Optional[float]:
+        sel = leg.config.greek_selector
+        step = instrument_master.strike_step(rt.config.symbol, rt.config.strike_step)
+        atm = atm_strike(underlying, step)
+        exp = leg.config.expiry or rt.config.expiry or date.today()
+        is_call = leg.config.option_type == OptionType.CE
+
+        offsets = list(range(0, sel.max_depth + 1))
+        candidates: list[int] = []
+        for d in offsets:
+            if sel.side in (GreekSide.BOTH, GreekSide.OTM if is_call else GreekSide.ITM):
+                candidates.append(d)
+            if d > 0 and sel.side in (GreekSide.BOTH, GreekSide.ITM if is_call else GreekSide.OTM):
+                candidates.append(-d)
+
+        best_strike = None
+        best_diff = float("inf")
+
+        for off in candidates:
+            strike = round_to_strike(atm + off * step, step)
+            tsym = trading_symbol(rt.config.symbol, exp, strike, leg.config.option_type)
+            q = market_data.quote(tsym, rt.config.symbol)
+            if not q:
+                continue
+            g = bs_greeks(underlying, strike, exp, q.ltp, is_call)
+
+            if sel.value_type == GreekValueType.PREMIUM:
+                if sel.between_low is not None and sel.between_high is not None:
+                    if sel.between_low <= q.ltp <= sel.between_high:
+                        return strike
+            elif sel.value_type == GreekValueType.NEAREST_PREMIUM:
+                if sel.nearest_value is None:
+                    continue
+                if sel.condition.value == "AboveEqual" and q.ltp < sel.nearest_value:
+                    continue
+                if sel.condition.value == "BelowEqual" and q.ltp > sel.nearest_value:
+                    continue
+                diff = abs(q.ltp - sel.nearest_value)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_strike = strike
+            elif sel.value_type == GreekValueType.DELTA:
+                if sel.between_low is not None and sel.between_high is not None:
+                    if sel.between_low <= g.delta <= sel.between_high:
+                        return strike
+            elif sel.value_type == GreekValueType.NEAREST_DELTA:
+                if sel.nearest_value is None:
+                    continue
+                diff = abs(g.delta - sel.nearest_value)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_strike = strike
+            elif sel.value_type == GreekValueType.IV:
+                if sel.between_low is not None and sel.between_high is not None:
+                    if sel.between_low <= g.iv <= sel.between_high:
+                        return strike
+            elif sel.value_type == GreekValueType.THETA:
+                if sel.between_low is not None and sel.between_high is not None:
+                    if sel.between_low <= g.theta <= sel.between_high:
+                        return strike
+
+        return best_strike
+
+    def _apply_straddle_width(self, rt: PortfolioRuntime) -> None:
+        mult = rt.config.other.straddle_width_multiplier
+        if mult is None:
+            return
+        underlying = rt.underlying_price or self._underlying_price(rt.config)
+        step = instrument_master.strike_step(rt.config.symbol, rt.config.strike_step)
+        atm = atm_strike(underlying, step)
+        exp = rt.config.expiry or date.today()
+        ce_q = market_data.quote(trading_symbol(rt.config.symbol, exp, atm, OptionType.CE), rt.config.symbol)
+        pe_q = market_data.quote(trading_symbol(rt.config.symbol, exp, atm, OptionType.PE), rt.config.symbol)
+        if not ce_q or not pe_q:
+            return
+        width = (ce_q.ltp + pe_q.ltp) * abs(mult)
+        for leg in rt.legs:
+            if leg.config.greek_selector.enabled:
+                continue
+            if leg.config.option_type == OptionType.CE:
+                raw = atm + width if mult >= 0 else atm - width
+            elif leg.config.option_type == OptionType.PE:
+                raw = atm - width if mult >= 0 else atm + width
+            else:
+                continue
+            leg.resolved_strike = round_to_strike(raw, step)
+            leg.trading_symbol = trading_symbol(
+                rt.config.symbol, exp, leg.resolved_strike, leg.config.option_type
+            )
+
+    # ------------------------------------------------------------------ tgt/sl
+    def _set_leg_tgt_sl(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        """Arm per-leg target / SL prices from entry fill.
+
+        Premium % semantics (Stoxxo-style):
+          SELL Tgt 65% → exit when premium falls 65% → price = entry * 0.35
+          SELL SL 125% → exit when premium rises 125% → price = entry * 2.25
+          BUY  Tgt 65% → exit when premium rises 65% → price = entry * 1.65
+          BUY  SL 125% → exit when premium falls 125% → price = entry * -0.25 (clamped logic via hit check)
+        Points (non-%): absolute premium offset from entry in the profit/loss direction.
+        """
+        if leg.avg_entry_price is None:
+            return
+        cfg = leg.config
+        entry = leg.avg_entry_price
+        is_sell = cfg.transaction == TransactionType.SELL
+
+        if cfg.target_type == TargetSLType.PREMIUM and cfg.target_value:
+            offset = apply_offset(entry, cfg.target_value)
+            # sell profit when premium drops; buy profit when premium rises
+            leg.target_price = round(entry - offset if is_sell else entry + offset, 2)
+            if str(cfg.target_value).endswith("%"):
+                pct = parse_value(cfg.target_value)[0] or 0
+                leg.target_price = round(
+                    entry * (1 - pct / 100) if is_sell else entry * (1 + pct / 100), 2
+                )
+
+        elif cfg.target_type == TargetSLType.ABSOLUTE_PREMIUM and cfg.target_value:
+            val, _ = parse_value(cfg.target_value)
+            leg.target_price = val
+
+        elif cfg.target_type == TargetSLType.UNDERLYING and cfg.target_value and leg.entry_underlying:
+            leg.target_price = self._underlying_level(leg.entry_underlying, cfg.target_value, leg, is_target=True)
+
+        elif cfg.target_type == TargetSLType.STRIKE and cfg.target_value and leg.resolved_strike:
+            val, kind = parse_value(cfg.target_value)
+            if val is not None:
+                if kind == "percent":
+                    # treat as points from strike for simplicity when %
+                    pts = leg.resolved_strike * val / 100
+                else:
+                    pts = val
+                direction = self._leg_direction(leg)
+                leg.target_price = leg.resolved_strike + direction * pts
+
+        elif cfg.target_type in (TargetSLType.DELTA, TargetSLType.THETA) and cfg.target_value:
+            val, _ = parse_value(cfg.target_value)
+            leg.target_price = val  # store greek target in target_price field
+
+        if cfg.sl_type == TargetSLType.PREMIUM and cfg.sl_value:
+            offset = apply_offset(entry, cfg.sl_value)
+            if str(cfg.sl_value).endswith("%"):
+                pct = parse_value(cfg.sl_value)[0] or 0
+                # SELL: adverse = premium up; BUY: adverse = premium down
+                leg.sl_price = round(
+                    entry * (1 + pct / 100) if is_sell else entry * (1 - pct / 100), 2
+                )
+            else:
+                leg.sl_price = round(entry + offset if is_sell else entry - offset, 2)
+
+        elif cfg.sl_type == TargetSLType.ABSOLUTE_PREMIUM and cfg.sl_value:
+            val, _ = parse_value(cfg.sl_value)
+            leg.sl_price = val
+
+        elif cfg.sl_type == TargetSLType.UNDERLYING and cfg.sl_value and leg.entry_underlying:
+            leg.sl_price = self._underlying_level(leg.entry_underlying, cfg.sl_value, leg, is_target=False)
+
+        elif cfg.sl_type == TargetSLType.STRIKE and cfg.sl_value and leg.resolved_strike:
+            val, kind = parse_value(cfg.sl_value)
+            if val is not None:
+                pts = leg.resolved_strike * val / 100 if kind == "percent" else val
+                direction = self._leg_direction(leg)
+                leg.sl_price = leg.resolved_strike - direction * pts
+
+        elif cfg.sl_type in (TargetSLType.DELTA, TargetSLType.THETA) and cfg.sl_value:
+            val, _ = parse_value(cfg.sl_value)
+            leg.sl_price = val
+
+        # Range opposite side SL
+        if rt.config.range_breakout.opposite_side_sl and leg.range_high and leg.range_low:
+            if cfg.transaction == TransactionType.BUY:
+                leg.sl_price = leg.range_low
+            else:
+                leg.sl_price = leg.range_high
+
+    def _leg_direction(self, leg: LegRuntime) -> int:
+        # Buy CE / Sell PE = long (+1); Sell CE / Buy PE = short (-1)
+        if leg.config.option_type == OptionType.CE:
+            return 1 if leg.config.transaction == TransactionType.BUY else -1
+        if leg.config.option_type == OptionType.PE:
+            return -1 if leg.config.transaction == TransactionType.BUY else 1
+        return 1 if leg.config.transaction == TransactionType.BUY else -1
+
+    def _underlying_level(self, entry_ul: float, raw: str, leg: LegRuntime, is_target: bool) -> float:
+        val, kind = parse_value(raw)
+        if val is None:
+            return entry_ul
+        direction = self._leg_direction(leg)
+        if kind == "percent":
+            move = entry_ul * val / 100.0
+        else:
+            # absolute like 17500 vs points like 50
+            if val > entry_ul * 0.5:  # treat as absolute level
+                return val
+            move = val
+        sign = direction if is_target else -direction
+        return round(entry_ul + sign * move, 2)
+
+    def _monitor_leg_tgt_sl(self, rt: PortfolioRuntime) -> None:
+        for leg in list(rt.legs):
+            if leg.status != LegStatus.OPEN:
+                continue
+            price = self._leg_price(rt, leg)
+            leg.ltp = price
+
+            # profit lock / trail target
+            self._update_leg_profit_trail(rt, leg)
+            self._update_leg_sl_trail(rt, leg)
+
+            hit_tgt = self._leg_target_hit(rt, leg, price)
+            hit_sl = self._leg_sl_hit(rt, leg, price)
+
+            if hit_tgt:
+                self._handle_leg_action(rt, leg, is_target=True, trailing=False)
+            elif hit_sl:
+                # SL wait
+                if leg.config.sl_wait_seconds and rt.config.other.leg_sl_monitoring.value == "Realtime":
+                    time.sleep(min(leg.config.sl_wait_seconds, 5))
+                    price2 = self._leg_price(rt, leg)
+                    if not self._leg_sl_hit(rt, leg, price2):
+                        continue
+                self._handle_leg_action(rt, leg, is_target=False, trailing=leg.trailed_sl is not None)
+
+    def _leg_target_hit(self, rt: PortfolioRuntime, leg: LegRuntime, price: float) -> bool:
+        cfg = leg.config
+        if cfg.target_type in (TargetSLType.NONE,):
+            # still check locked / trailed
+            if leg.locked_profit is not None and leg.avg_entry_price is not None:
+                pnl = self._leg_unrealized(leg, price)
+                if pnl <= leg.locked_profit and leg.locked_profit > 0:
+                    # lock hit means exit when comes back to lock — actually lock is min profit floor monitored as SL-like
+                    pass
+            if leg.trailed_target is not None:
+                is_sell = cfg.transaction == TransactionType.SELL
+                if is_sell and price <= leg.trailed_target:
+                    return True
+                if not is_sell and price >= leg.trailed_target:
+                    return True
+            return False
+
+        if cfg.target_type in (TargetSLType.PREMIUM, TargetSLType.ABSOLUTE_PREMIUM):
+            if leg.target_price is None:
+                return False
+            is_sell = cfg.transaction == TransactionType.SELL
+            return price <= leg.target_price if is_sell else price >= leg.target_price
+
+        if cfg.target_type in (TargetSLType.UNDERLYING, TargetSLType.STRIKE):
+            ul = rt.underlying_price or 0
+            if leg.target_price is None:
+                return False
+            direction = self._leg_direction(leg)
+            return ul >= leg.target_price if direction > 0 else ul <= leg.target_price
+
+        if cfg.target_type == TargetSLType.DELTA and leg.delta is not None and leg.target_price is not None:
+            return abs(leg.delta) >= abs(leg.target_price) if leg.target_price > 0 else leg.delta <= leg.target_price
+
+        if cfg.target_type == TargetSLType.THETA and leg.theta is not None and leg.target_price is not None:
+            return leg.theta <= leg.target_price if leg.target_price < 0 else leg.theta >= leg.target_price
+
+        if leg.trailed_target is not None:
+            is_sell = cfg.transaction == TransactionType.SELL
+            return price <= leg.trailed_target if is_sell else price >= leg.trailed_target
+        return False
+
+    def _leg_sl_hit(self, rt: PortfolioRuntime, leg: LegRuntime, price: float) -> bool:
+        cfg = leg.config
+        sl = leg.trailed_sl if leg.trailed_sl is not None else leg.sl_price
+        if sl is None and cfg.sl_type == TargetSLType.NONE:
+            return False
+
+        if cfg.sl_type in (TargetSLType.PREMIUM, TargetSLType.ABSOLUTE_PREMIUM) or (
+            sl is not None and cfg.sl_type == TargetSLType.NONE
+        ):
+            if sl is None:
+                return False
+            is_sell = cfg.transaction == TransactionType.SELL
+            return price >= sl if is_sell else price <= sl
+
+        if cfg.sl_type in (TargetSLType.UNDERLYING, TargetSLType.STRIKE):
+            ul = rt.underlying_price or 0
+            if sl is None:
+                return False
+            direction = self._leg_direction(leg)
+            return ul <= sl if direction > 0 else ul >= sl
+
+        if cfg.sl_type == TargetSLType.DELTA and leg.delta is not None and sl is not None:
+            return leg.delta <= sl or leg.delta >= sl  # simplified
+        return False
+
+    def _update_leg_profit_trail(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        pl = leg.config.profit_lock
+        if not pl.if_profit_reaches and not pl.for_every_increase:
+            return
+        price = leg.ltp or self._leg_price(rt, leg)
+        pnl = self._leg_unrealized(leg, price)
+        per_lot = rt.config.tgt_sl_on_per_lot
+        lot_size = instrument_master.lot_size(rt.config.symbol)
+        check_pnl = pnl / max(leg.config.lots * lot_size / lot_size, 1) if per_lot else pnl
+        # Use rupee PnL for locking
+        if pl.if_profit_reaches and check_pnl >= pl.if_profit_reaches and pl.lock_minimum_profit_at is not None:
+            if leg.locked_profit is None:
+                leg.locked_profit = pl.lock_minimum_profit_at
+                leg.notes.append(f"Profit locked at {leg.locked_profit}")
+
+        if pl.for_every_increase and pl.trail_by:
+            # trail target in premium space approx using pnl steps
+            steps = int(check_pnl // pl.for_every_increase) if pl.for_every_increase else 0
+            if steps > 0 and leg.avg_entry_price:
+                trail_pnl = steps * pl.trail_by
+                # convert to premium trail approx
+                is_sell = leg.config.transaction == TransactionType.SELL
+                per_unit = trail_pnl / max(leg.filled_qty, 1)
+                if is_sell:
+                    leg.trailed_target = round(leg.avg_entry_price - per_unit, 2)
+                else:
+                    leg.trailed_target = round(leg.avg_entry_price + per_unit, 2)
+
+        # locked profit acts as exit floor
+        if leg.locked_profit is not None and check_pnl <= leg.locked_profit:
+            # only after having exceeded lock level once — already set
+            if check_pnl < leg.locked_profit:
+                self._handle_leg_action(rt, leg, is_target=True, trailing=True)
+
+    def _update_leg_sl_trail(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        st = leg.config.sl_trail
+        if not st.for_every_increase or not st.trail_sl_by or leg.sl_price is None or leg.avg_entry_price is None:
+            return
+        if rt.config.trail_sl_only_after_move_to_cost and not leg.moved_sl_to_cost:
+            return
+
+        price = leg.ltp or self._leg_price(rt, leg)
+        is_sell = leg.config.transaction == TransactionType.SELL
+        entry = leg.avg_entry_price
+
+        inc_val, inc_kind = parse_value(st.for_every_increase)
+        trail_val, trail_kind = parse_value(st.trail_sl_by)
+        if inc_val is None or trail_val is None:
+            return
+
+        if is_sell:
+            move = entry - price
+        else:
+            move = price - entry
+        if move <= 0:
+            return
+
+        step = entry * (inc_val / 100.0) if inc_kind == "percent" else inc_val
+        trail = entry * (trail_val / 100.0) if trail_kind == "percent" else trail_val
+        if step <= 0:
+            return
+        n = int(move // step)
+        if n <= 0:
+            return
+        base_sl = leg.sl_price
+        if is_sell:
+            new_sl = base_sl - n * trail
+            # trail from current if moved to cost
+            if leg.moved_sl_to_cost:
+                ref = getattr(leg, "_trail_ref_price", price)
+                new_sl = entry - n * trail  # from cost
+            if leg.trailed_sl is None or new_sl < leg.trailed_sl:
+                leg.trailed_sl = round(new_sl, 2)
+        else:
+            new_sl = base_sl + n * trail
+            if leg.trailed_sl is None or new_sl > leg.trailed_sl:
+                leg.trailed_sl = round(new_sl, 2)
+
+    def _handle_leg_action(self, rt: PortfolioRuntime, leg: LegRuntime, is_target: bool, trailing: bool) -> None:
+        cfg = leg.config
+        action = cfg.on_target if is_target else cfg.on_sl
+        action_on = rt.config.other.on_target_action_on if is_target else rt.config.other.on_sl_action_on
+
+        if trailing and action_on.value == "OnTarget_Only" and is_target:
+            # trailing only shouldn't fire OnTarget_Only — still exit
+            pass
+        if trailing and "Trailing_Only" in action_on.value:
+            pass
+
+        reason = "Target" if is_target else "SL"
+        keep = action == OnAction.KEEP_LEG_RUNNING or action == OnAction.PYRAMIDING
+
+        if action != OnAction.KEEP_LEG_RUNNING:
+            self._exit_leg(rt, leg, reason=reason, keep_running=keep)
+
+        # Move SL to cost on other legs
+        if not is_target and rt.config.move_sl_to_cost:
+            self._move_sl_to_cost(rt, exclude_leg_id=leg.config.id)
+
+        if action == OnAction.NONE:
+            return
+        if action == OnAction.SQOFF_CURRENT_PORTFOLIO:
+            self._square_off_portfolio(rt, f"Leg {leg.config.id} {reason}")
+            return
+        if action == OnAction.SQOFF_LEG:
+            lid = cfg.on_target_leg_id if is_target else cfg.on_sl_leg_id
+            if lid:
+                for l in rt.legs:
+                    if l.config.id == lid:
+                        self._exit_leg(rt, l, reason=f"Linked from leg {leg.config.id}")
+            return
+        if action == OnAction.EXECUTE_LEG:
+            lid = cfg.on_target_leg_id if is_target else cfg.on_sl_leg_id
+            delay = rt.config.other.execute_legs_delay_seconds
+            if delay:
+                time.sleep(min(delay, 2))
+            for l in rt.legs:
+                if l.config.id == lid and l.status in (LegStatus.IDLE, LegStatus.PENDING):
+                    self._resolve_leg_strike(rt, l)
+                    self._enter_leg(rt, l)
+            return
+        if action == OnAction.SQOFF_OTHER_PORTFOLIO:
+            name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
+            if name:
+                for other in self.portfolios.values():
+                    if other.config.name == name:
+                        self._square_off_portfolio(other, f"From {rt.config.name}")
+            return
+        if action == OnAction.EXECUTE_OTHER_PORTFOLIO:
+            name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
+            delay = rt.config.other.execute_portfolio_delay_seconds
+            if delay:
+                time.sleep(min(delay, 2))
+            if name:
+                for other in self.portfolios.values():
+                    if other.config.name == name and other.status == PortfolioStatus.DISABLED:
+                        self.execute(other.config.id, manual=True)
+            return
+        if action in (OnAction.REEXECUTE_CURRENT_PORTFOLIO, OnAction.REEXECUTE):
+            self._reexecute_portfolio(rt, reason)
+            return
+        if action == OnAction.REEXECUTE_PORTFOLIO_ON_COMPLETE:
+            open_left = [l for l in rt.legs if l.status == LegStatus.OPEN]
+            if not open_left:
+                self._reexecute_portfolio(rt, reason)
+            return
+        if action == OnAction.REEXECUTE_PORTFOLIO_AT_ENTRY_PRICE:
+            self._reexecute_portfolio(rt, reason, at_entry_price=True)
+            return
+        if action == OnAction.REEXECUTE_LEG:
+            max_count = 0
+            name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
+            if name and str(name).isdigit():
+                max_count = int(name)
+            if max_count and leg.reexecute_count >= max_count:
+                return
+            if not self._leg_reexec_safety(leg):
+                return
+            delay = rt.config.other.execute_legs_delay_seconds
+            if delay:
+                time.sleep(min(delay, 2))
+            new_leg = self._clone_leg(rt, leg)
+            self._resolve_leg_strike(rt, new_leg)
+            self._enter_leg(rt, new_leg)
+            leg.reexecute_count += 1
+            return
+        if action == OnAction.REENTRY:
+            if rt.config.other.reentry.no_reentry_if_moved_sl_to_cost and leg.moved_sl_to_cost:
+                return
+            max_count = 0
+            name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
+            if name and str(name).isdigit():
+                max_count = int(name)
+            if max_count and leg.reentry_count >= max_count:
+                return
+            leg.status = LegStatus.REENTRY_WAITING
+            leg.reentry_count += 1
+            leg.notes.append("Waiting for ReEntry price")
+            return
+        if action == OnAction.PYRAMIDING:
+            new_leg = self._clone_leg(rt, leg, same_strike=True)
+            self._enter_leg(rt, new_leg)
+            return
+        if action == OnAction.SQOFF_LINKED_LEGS:
+            ids = set(leg.linked_leg_ids + [leg.config.id, leg.parent_leg_id or -1])
+            for l in rt.legs:
+                if l.config.id in ids or leg.config.id in l.linked_leg_ids:
+                    self._exit_leg(rt, l, reason="SqOff Linked")
+            return
+        if action == OnAction.REEXECUTE_AT_OPPOSITE_LEG_LTP:
+            opposite = self._opposite_leg(rt, leg)
+            if opposite and opposite.ltp:
+                new_leg = self._clone_leg(rt, leg)
+                new_leg.config.greek_selector.enabled = True
+                new_leg.config.greek_selector.value_type = GreekValueType.NEAREST_PREMIUM
+                new_leg.config.greek_selector.nearest_value = opposite.ltp
+                new_leg.config.greek_selector.max_depth = 10
+                rt.config.premium_greek_legs = True
+                self._resolve_leg_strike(rt, new_leg)
+                self._enter_leg(rt, new_leg)
+            return
+        if action == OnAction.KEEP_LEG_RUNNING:
+            return
+
+    def _move_sl_to_cost(self, rt: PortfolioRuntime, exclude_leg_id: int) -> None:
+        for leg in rt.legs:
+            if leg.config.id == exclude_leg_id or leg.status != LegStatus.OPEN:
+                continue
+            price = self._leg_price(rt, leg)
+            unreal = self._leg_unrealized(leg, price)
+            if unreal <= 0 or leg.avg_entry_price is None:
+                continue
+            # BEP = avg + 0.05%
+            if leg.config.transaction == TransactionType.BUY:
+                leg.sl_price = round(leg.avg_entry_price * 1.0005, 2)
+            else:
+                leg.sl_price = round(leg.avg_entry_price * 0.9995, 2)
+            leg.trailed_sl = leg.sl_price
+            leg.moved_sl_to_cost = True
+            leg._trail_ref_price = price  # type: ignore
+            leg.notes.append(f"SL moved to cost @ {leg.sl_price}")
+
+    def _monitor_combined_tgt_sl(self, rt: PortfolioRuntime) -> None:
+        cfg = rt.config
+        self._refresh_values(rt)
+        pnl = rt.pnl
+        cp = rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots
+
+        # profit protection
+        pp = cfg.combined_target.profit_protection
+        if pp.if_profit_reaches and pnl >= pp.if_profit_reaches and pp.lock_minimum_profit_at is not None:
+            if rt.locked_profit is None:
+                rt.locked_profit = pp.lock_minimum_profit_at
+                self._note(rt, f"Portfolio profit locked at {rt.locked_profit}")
+        # Only exit on lock once profit has been above the lock floor (avoid arm+fire same tick)
+        if rt.locked_profit is not None and pnl < rt.locked_profit:
+            peak = getattr(rt, "_profit_lock_peak", None)
+            if peak is not None and peak > rt.locked_profit:
+                self._square_off_portfolio(rt, "Profit Lock")
+                self._portfolio_on_action(rt, cfg.combined_target.on_target, True)
+                return
+        if rt.locked_profit is not None:
+            rt._profit_lock_peak = max(getattr(rt, "_profit_lock_peak", pnl) or pnl, pnl)  # type: ignore
+
+        if pp.for_every_increase and pp.trail_by and pnl > 0:
+            steps = int(pnl // pp.for_every_increase)
+            if steps > 0:
+                rt.locked_profit = max(rt.locked_profit or 0, steps * pp.trail_by)
+
+        # Target
+        ct = cfg.combined_target
+        if ct.target_type != TargetSLType.NONE and ct.target_value:
+            if self._combined_target_hit(rt, ct.target_type, ct.target_value, pnl, cp):
+                self._square_off_portfolio(rt, "Combined Target")
+                self._portfolio_on_action(rt, ct.on_target, True)
+                return
+
+        # SL
+        cs = cfg.combined_sl
+        if cs.sl_type != TargetSLType.NONE:
+            if self._combined_sl_hit(rt, cs, pnl, cp):
+                if cs.sl_wait_seconds:
+                    time.sleep(min(cs.sl_wait_seconds, 5))
+                    self._refresh_values(rt)
+                    if not self._combined_sl_hit(rt, cs, rt.pnl, rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots):
+                        return
+                if cs.sqoff_only_loss_making:
+                    for leg in rt.legs:
+                        if leg.status == LegStatus.OPEN and self._leg_unrealized(leg, leg.ltp or 0) < 0:
+                            self._exit_leg(rt, leg, reason="CombinedSL LossLeg")
+                else:
+                    self._square_off_portfolio(rt, "Combined SL")
+                self._portfolio_on_action(rt, cs.on_sl, False)
+
+        # Combined SL trailing (rupees)
+        if cs.sl_type == TargetSLType.COMBINED_LOSS and cs.sl_trail.for_every_increase and cs.sl_trail.trail_by:
+            if pnl > 0:
+                steps = int(pnl // cs.sl_trail.for_every_increase)
+                if steps > 0 and cs.sl_value:
+                    base, _ = parse_value(cs.sl_value)
+                    if base:
+                        rt.trailed_sl = base - steps * cs.sl_trail.trail_by
+
+    def _combined_target_hit(self, rt, ttype, value, pnl, cp) -> bool:
+        val, kind = parse_value(value)
+        if val is None:
+            return False
+        if ttype == TargetSLType.COMBINED_PROFIT:
+            if kind == "percent" and rt.entry_combined_premium:
+                target = abs(rt.entry_combined_premium) * val / 100 * instrument_master.lot_size(rt.config.symbol)
+                return pnl >= target
+            return pnl >= val
+        if ttype == TargetSLType.COMBINED_PREMIUM:
+            if cp is None or rt.entry_combined_premium is None:
+                return False
+            # credit: entry -200, tgt 10% -> -180
+            if kind == "percent":
+                target_cp = rt.entry_combined_premium * (1 - val / 100) if rt.entry_combined_premium < 0 else rt.entry_combined_premium * (1 + val / 100)
+            else:
+                # points improvement
+                target_cp = rt.entry_combined_premium + val if rt.entry_combined_premium < 0 else rt.entry_combined_premium - val
+                if rt.entry_combined_premium < 0:
+                    target_cp = rt.entry_combined_premium + val  # less negative
+            if rt.entry_combined_premium < 0:
+                return cp >= target_cp  # e.g. -180 >= -180
+            return cp <= target_cp
+        if ttype == TargetSLType.ABSOLUTE_COMBINED_PREMIUM:
+            return cp is not None and ((cp >= val) if (rt.entry_combined_premium or 0) < 0 else cp <= val)
+        if ttype == TargetSLType.UNDERLYING_MOVEMENT:
+            ul = rt.underlying_price
+            if ul is None:
+                return False
+            if kind == "percent":
+                # need entry underlying — use first leg
+                entry_ul = next((l.entry_underlying for l in rt.legs if l.entry_underlying), None)
+                if entry_ul is None:
+                    return False
+                target = entry_ul * (1 + val / 100)
+                return ul >= target if val >= 0 else ul <= target
+            if val > (ul * 0.5):
+                return ul >= val if val >= ul else ul <= val
+            entry_ul = next((l.entry_underlying for l in rt.legs if l.entry_underlying), ul)
+            return ul >= entry_ul + val
+        if ttype in (TargetSLType.DELTA, TargetSLType.THETA):
+            g = rt.delta if ttype == TargetSLType.DELTA else rt.theta
+            return g is not None and abs(g) >= abs(val)
+        return False
+
+    def _combined_sl_hit(self, rt, cs, pnl, cp) -> bool:
+        ttype = cs.sl_type
+        if ttype == TargetSLType.COMBINED_LOSS or ttype == TargetSLType.LOSS_AND_UNDERLYING_RANGE:
+            sl_limit = rt.trailed_sl
+            if sl_limit is None:
+                val, kind = parse_value(cs.sl_value)
+                if val is not None:
+                    sl_limit = val
+            if sl_limit is not None and pnl <= -abs(sl_limit):
+                return True
+            if ttype == TargetSLType.LOSS_AND_UNDERLYING_RANGE:
+                ul = rt.underlying_price
+                if ul is not None:
+                    below, _ = parse_value(cs.underlying_range_below)
+                    above, _ = parse_value(cs.underlying_range_above)
+                    if below is not None and ul <= below:
+                        return True
+                    if above is not None and ul >= above:
+                        return True
+            return False
+        if ttype in (TargetSLType.COMBINED_PREMIUM, TargetSLType.ABSOLUTE_COMBINED_PREMIUM):
+            return self._combined_premium_sl_hit(rt, ttype, cs.sl_value, cp)
+        if ttype == TargetSLType.UNDERLYING_MOVEMENT:
+            return self._combined_target_hit(rt, ttype, cs.sl_value, pnl, cp)
+        if ttype == TargetSLType.DELTA:
+            if rt.delta is None:
+                return False
+            if cs.delta_below is not None and rt.delta <= cs.delta_below:
+                return True
+            if cs.delta_above is not None and rt.delta >= cs.delta_above:
+                return True
+        if ttype == TargetSLType.THETA:
+            if rt.theta is None:
+                return False
+            if cs.theta_below is not None and rt.theta <= cs.theta_below:
+                return True
+            if cs.theta_above is not None and rt.theta >= cs.theta_above:
+                return True
+        return False
+
+    def _combined_premium_sl_hit(self, rt, ttype, value, cp) -> bool:
+        """Adverse combined-premium move (opposite of target improvement)."""
+        val, kind = parse_value(value)
+        if val is None or cp is None or rt.entry_combined_premium is None:
+            return False
+        entry = rt.entry_combined_premium
+        if ttype == TargetSLType.ABSOLUTE_COMBINED_PREMIUM:
+            # Absolute adverse level: credit worsens below -val, debit worsens above +val
+            if entry < 0:
+                return cp <= -abs(val)
+            return cp >= abs(val)
+        # CombinedPremium % or points — adverse from entry
+        if kind == "percent":
+            if entry < 0:
+                # credit -200, SL 50% → -300
+                sl_cp = entry * (1 + val / 100.0)
+                return cp <= sl_cp
+            sl_cp = entry * (1 + val / 100.0)
+            return cp >= sl_cp
+        if entry < 0:
+            return cp <= entry - abs(val)
+        return cp >= entry + abs(val)
+
+    def _monitor_ce_pe_pnl(self, rt: PortfolioRuntime) -> None:
+        extra = rt.config.extra
+        ce_pnl = sum(l.pnl + self._leg_unrealized(l, l.ltp or 0) for l in rt.legs if l.config.option_type == OptionType.CE)
+        pe_pnl = sum(l.pnl + self._leg_unrealized(l, l.ltp or 0) for l in rt.legs if l.config.option_type == OptionType.PE)
+        if extra.all_ce_max_loss is not None and ce_pnl <= -abs(extra.all_ce_max_loss):
+            for l in rt.legs:
+                if l.config.option_type == OptionType.CE and l.status == LegStatus.OPEN:
+                    self._exit_leg(rt, l, reason="CE Max Loss")
+        if extra.all_ce_max_profit is not None and ce_pnl >= extra.all_ce_max_profit:
+            for l in rt.legs:
+                if l.config.option_type == OptionType.CE and l.status == LegStatus.OPEN:
+                    self._exit_leg(rt, l, reason="CE Max Profit")
+        if extra.all_pe_max_loss is not None and pe_pnl <= -abs(extra.all_pe_max_loss):
+            for l in rt.legs:
+                if l.config.option_type == OptionType.PE and l.status == LegStatus.OPEN:
+                    self._exit_leg(rt, l, reason="PE Max Loss")
+        if extra.all_pe_max_profit is not None and pe_pnl >= extra.all_pe_max_profit:
+            for l in rt.legs:
+                if l.config.option_type == OptionType.PE and l.status == LegStatus.OPEN:
+                    self._exit_leg(rt, l, reason="PE Max Profit")
+
+    def _portfolio_on_action(self, rt: PortfolioRuntime, action: OnAction, is_target: bool) -> None:
+        if action in (OnAction.REEXECUTE, OnAction.REEXECUTE_CURRENT_PORTFOLIO):
+            self._reexecute_portfolio(rt, "Combined")
+        elif action == OnAction.REEXECUTE_AT_ENTRY_PRICE:
+            self._reexecute_portfolio(rt, "Combined", at_entry_price=True)
+        elif action == OnAction.SQOFF_OTHER_PORTFOLIO:
+            name = rt.config.combined_target.portfolio_name if is_target else rt.config.combined_sl.portfolio_name
+            if name:
+                for other in self.portfolios.values():
+                    if other.config.name == name:
+                        self._square_off_portfolio(other, "Combined action")
+        elif action == OnAction.EXECUTE_OTHER_PORTFOLIO:
+            name = rt.config.combined_target.portfolio_name if is_target else rt.config.combined_sl.portfolio_name
+            if name:
+                for other in self.portfolios.values():
+                    if other.config.name == name:
+                        self.execute(other.config.id, manual=True)
+
+    # ------------------------------------------------------------------ W&T / range / reentry
+    def _check_wait_and_trade(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        price = self._leg_price(rt, leg)
+        target = leg.wait_and_trade_price
+        if target is None:
+            return
+
+        # trail W&T
+        if rt.config.other.trail_wait_and_trade and leg.config.wait_and_trade:
+            val, kind = parse_value(leg.config.wait_and_trade)
+            if val is not None and val < 0:
+                # trail up with LTP keeping gap
+                gap = abs(price * val / 100) if kind == "percent" else abs(val)
+                new_wt = price - gap
+                if leg.wait_and_trade_price is None or new_wt > leg.wait_and_trade_price:
+                    leg.wait_and_trade_price = round(new_wt, 2)
+                    target = leg.wait_and_trade_price
+
+        wt_val, _ = parse_value(leg.config.wait_and_trade)
+        hit = False
+        if wt_val is not None and wt_val < 0:
+            hit = price <= target
+        else:
+            hit = price >= target
+
+        # force execute price
+        if not hit and leg.force_execute_price is not None:
+            if leg.config.transaction == TransactionType.SELL:
+                hit = price <= leg.force_execute_price
+            else:
+                hit = price >= leg.force_execute_price
+
+        if hit:
+            if rt.config.other.cancel_other_side_on_one_activated:
+                for other in rt.legs:
+                    if other.config.id != leg.config.id and other.status == LegStatus.WAIT_AND_TRADE:
+                        other.status = LegStatus.CANCELLED
+                        other.notes.append("Cancelled — other side activated")
+            self._enter_leg(rt, leg)
+            if rt.config.extra.force_other_legs_on_wt:
+                self._arm_force_other_wt(rt, leg)
+
+    def _arm_force_other_wt(self, rt: PortfolioRuntime, triggered: LegRuntime) -> None:
+        adj = rt.config.extra.wt_force_price_adjust
+        for leg in rt.legs:
+            if leg.status != LegStatus.WAIT_AND_TRADE or leg.config.id == triggered.config.id:
+                continue
+            base = self._leg_price(rt, leg)
+            # reverse of WT direction
+            val, kind = parse_value(adj)
+            if val is not None:
+                delta = base * val / 100 if kind == "percent" else val
+                # original WT positive -> force negative
+                wt_val, _ = parse_value(leg.config.wait_and_trade)
+                if wt_val and wt_val > 0:
+                    leg.force_execute_price = round(base - delta, 2)
+                else:
+                    leg.force_execute_price = round(base + delta, 2)
+            if rt.config.extra.force_execute_time_seconds:
+                # schedule via note — check elapsed in subsequent ticks
+                leg._force_deadline = time.time() + rt.config.extra.force_execute_time_seconds  # type: ignore
+
+        # process deadlines
+        for leg in rt.legs:
+            deadline = getattr(leg, "_force_deadline", None)
+            if deadline and time.time() >= deadline and leg.status == LegStatus.WAIT_AND_TRADE:
+                self._enter_leg(rt, leg)
+
+    def _setup_range_breakout(self, rt: PortfolioRuntime) -> None:
+        self._resolve_strikes(rt)
+        for leg in rt.legs:
+            if leg.config.idle:
+                continue
+            if leg.trading_symbol:
+                market_data.reset_leg_range(leg.trading_symbol)
+            leg.status = LegStatus.RANGE_BREAKOUT
+
+    def _check_range_breakout(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        if leg.range_high is None or leg.range_low is None:
+            return
+        price = self._leg_price(rt, leg)
+        hit = False
+        if leg.config.transaction == TransactionType.BUY and price >= leg.range_high:
+            hit = True
+        if leg.config.transaction == TransactionType.SELL and price <= leg.range_low:
+            hit = True
+        if hit:
+            if rt.config.other.cancel_other_side_on_one_activated:
+                for other in rt.legs:
+                    if other.config.id != leg.config.id and other.status == LegStatus.RANGE_BREAKOUT:
+                        other.status = LegStatus.CANCELLED
+            self._enter_leg(rt, leg)
+
+    def _check_reentry(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        re = rt.config.other.reentry
+        delay = re.min_delay_seconds
+        if leg.exit_time and (self.now() - leg.exit_time).total_seconds() < delay:
+            return
+        target = leg.original_avg_entry_price if re.at_original_avg else leg.avg_entry_price
+        if target is None:
+            return
+        price = self._leg_price(rt, leg)
+
+        # trigger gate
+        if re.trigger_on.value != "None":
+            trigger = leg.sl_price if re.trigger_on.value == "SLPrice" else leg.original_avg_entry_price
+            if trigger is None:
+                trigger = target
+            buf_val, buf_kind = parse_value(re.trigger_buffer)
+            buf = 0.0
+            if buf_val is not None:
+                buf = trigger * buf_val / 100 if buf_kind == "percent" else buf_val
+            if leg.config.transaction == TransactionType.SELL:
+                gate = trigger + buf
+                if price < gate and not getattr(leg, "_reentry_triggered", False):
+                    return
+            else:
+                gate = trigger - buf
+                if price > gate and not getattr(leg, "_reentry_triggered", False):
+                    return
+            leg._reentry_triggered = True  # type: ignore
+
+        hit = price <= target if leg.config.transaction == TransactionType.SELL else price >= target
+        if hit:
+            new_leg = self._clone_leg(rt, leg, same_strike=True)
+            # keep same strike for reentry
+            new_leg.resolved_strike = leg.resolved_strike
+            new_leg.trading_symbol = leg.trading_symbol
+            self._enter_leg(rt, new_leg)
+            leg.status = LegStatus.COMPLETED
+
+    # ------------------------------------------------------------------ helpers
+    def _reexecute_portfolio(self, rt: PortfolioRuntime, reason: str, at_entry_price: bool = False) -> None:
+        cfg = rt.config
+        if cfg.other.reexecute_count and rt.reexecute_count >= cfg.other.reexecute_count:
+            self._note(rt, "ReExecute count exceeded")
+            return
+        if rt.last_execution_time:
+            elapsed = (self.now() - rt.last_execution_time).total_seconds()
+            if elapsed < cfg.other.portfolio_reexec_safety_seconds:
+                self._note(rt, "ReExecute blocked by safety seconds")
+                return
+
+        delay = cfg.other.execute_portfolio_delay_seconds
+        if delay:
+            time.sleep(min(delay, 2))
+
+        new_cfg = copy.deepcopy(cfg)
+        rt.reexecute_count += 1
+        new_cfg.id = __import__("uuid").uuid4().hex[:12]
+        base = cfg.original_name if hasattr(cfg, "original_name") and cfg.original_name else cfg.name.split("_REX")[0]
+        new_cfg.name = f"{base}_REX{rt.reexecute_count}"
+        if "_REX" in cfg.name:
+            pass
+        new_rt = self.create_portfolio(new_cfg)
+        new_rt.original_name = base
+        new_rt.reexecute_count = rt.reexecute_count
+        if at_entry_price and rt.entry_combined_premium is not None:
+            new_rt.config.entry.execution_mode = PortfolioExecutionMode.COMBINED_PREMIUM
+            new_rt.config.entry.entry_price = rt.entry_combined_premium
+            new_rt.status = PortfolioStatus.MONITORING
+            self._note(new_rt, f"ReExec at entry price {rt.entry_combined_premium} ({reason})")
+        else:
+            self.execute(new_rt.config.id, manual=True)
+            self._note(new_rt, f"ReExecuted from {cfg.name} ({reason})")
+
+    def _clone_leg(self, rt: PortfolioRuntime, leg: LegRuntime, same_strike: bool = False) -> LegRuntime:
+        new_id = max((l.config.id for l in rt.legs), default=0) + 1
+        cfg = copy.deepcopy(leg.config)
+        cfg.id = new_id
+        cfg.idle = False
+        new_leg = LegRuntime(config=cfg, status=LegStatus.PENDING)
+        new_leg.parent_leg_id = leg.config.id
+        leg.linked_leg_ids.append(new_id)
+        new_leg.linked_leg_ids = list(set(leg.linked_leg_ids + [leg.config.id]))
+        if same_strike:
+            new_leg.resolved_strike = leg.resolved_strike
+            new_leg.trading_symbol = leg.trading_symbol
+        rt.legs.append(new_leg)
+        rt.config.legs.append(cfg)
+        return new_leg
+
+    def _opposite_leg(self, rt: PortfolioRuntime, leg: LegRuntime) -> Optional[LegRuntime]:
+        want = OptionType.PE if leg.config.option_type == OptionType.CE else OptionType.CE
+        for l in rt.legs:
+            if l.config.option_type == want and l.status == LegStatus.OPEN:
+                return l
+        return None
+
+    def _leg_reexec_safety(self, leg: LegRuntime) -> bool:
+        if not leg.entry_time:
+            return True
+        # use portfolio setting via parent — approximate 3s
+        return (self.now() - leg.entry_time).total_seconds() >= 3
+
+    def _underlying_price(self, cfg: PortfolioConfig) -> float:
+        if cfg.underlying == UnderlyingType.FUTURE:
+            return market_data.get_future(cfg.symbol)
+        return market_data.get_spot(cfg.symbol)
+
+    def _leg_price(self, rt: PortfolioRuntime, leg: LegRuntime) -> float:
+        if not leg.trading_symbol:
+            return leg.ltp or 0.0
+        q = market_data.quote(leg.trading_symbol, rt.config.symbol)
+        if not q:
+            return leg.ltp or 0.0
+        is_buy = leg.config.transaction == TransactionType.BUY
+        # For monitoring existing position, use LTP primarily; BidAsk for live valuation
+        return self._select_price(rt.config.price_type, q, is_buy)
+
+    def _select_price(self, price_type: PriceType, q, is_buy: bool) -> float:
+        if price_type == PriceType.LTP:
+            return q.ltp
+        if price_type == PriceType.BID_ASK:
+            return q.ask if is_buy else q.bid
+        # BidAskAvg
+        if is_buy:
+            depths = q.depth_asks or [q.ask]
+        else:
+            depths = q.depth_bids or [q.bid]
+        return sum(depths) / len(depths)
+
+    def _price_for_order(self, rt, leg, q, is_entry: bool) -> Optional[float]:
+        cfg = rt.config
+        ot = cfg.entry.order_type if is_entry else cfg.exit.order_type
+        if ot == OrderType.MARKET:
+            return None
+        is_buy = leg.config.transaction == TransactionType.BUY
+        if not is_entry:
+            is_buy = not is_buy
+        base = self._select_price(cfg.price_type, q, is_buy)
+        adj = cfg.entry.limit_price_adjust if is_entry else cfg.exit.limit_price_adjust
+        return adjust_price(base, adj, is_buy)
+
+    def _leg_unrealized(self, leg: LegRuntime, price: float) -> float:
+        if leg.avg_entry_price is None or leg.filled_qty <= 0:
+            return 0.0
+        if leg.config.transaction == TransactionType.BUY:
+            return (price - leg.avg_entry_price) * leg.filled_qty
+        return (leg.avg_entry_price - price) * leg.filled_qty
+
+    def _refresh_values(self, rt: PortfolioRuntime) -> None:
+        cfg = rt.config
+        rt.underlying_price = self._underlying_price(cfg)
+        total = 0.0
+        per_lot = 0.0
+        pnl = 0.0
+        delta = theta = gamma = vega = 0.0
+        lot_size = instrument_master.lot_size(cfg.symbol)
+        active = 0
+
+        for leg in rt.legs:
+            if leg.status in (LegStatus.CANCELLED, LegStatus.REJECTED):
+                continue
+            # ensure symbol
+            if not leg.trading_symbol and leg.config.option_type != OptionType.FUT:
+                if leg.resolved_strike or leg.config.strike or leg.config.relative_strike:
+                    try:
+                        self._resolve_leg_strike(rt, leg)
+                    except Exception:
+                        pass
+            if not leg.trading_symbol:
+                continue
+            q = market_data.quote(leg.trading_symbol, cfg.symbol)
+            if not q:
+                continue
+            price = self._select_price(cfg.price_type, q, leg.config.transaction == TransactionType.BUY)
+            leg.ltp = price
+            leg.bid = q.bid
+            leg.ask = q.ask
+
+            if leg.status != LegStatus.IDLE:
+                sp = signed_premium(leg.config.transaction.value, price, leg.config.lots)
+                total += signed_premium(leg.config.transaction.value, price, leg.config.lots) * lot_size
+                per_lot += signed_premium(leg.config.transaction.value, price, 1)
+                active += 1
+
+            if leg.status in (LegStatus.OPEN, LegStatus.PARTIAL):
+                pnl += leg.pnl + self._leg_unrealized(leg, price)
+
+            if leg.config.option_type in (OptionType.CE, OptionType.PE) and leg.resolved_strike and leg.config.expiry:
+                g = bs_greeks(
+                    rt.underlying_price or q.ltp,
+                    leg.resolved_strike,
+                    leg.config.expiry,
+                    price,
+                    leg.config.option_type == OptionType.CE,
+                )
+                sign = 1 if leg.config.transaction == TransactionType.BUY else -1
+                qty_lots = leg.config.lots
+                leg.delta = g.delta * sign
+                leg.theta = g.theta * sign
+                leg.gamma = g.gamma * sign
+                leg.vega = g.vega * sign
+                leg.iv = g.iv
+                delta += g.delta * sign * qty_lots
+                theta += g.theta * sign * qty_lots
+                gamma += g.gamma * sign * qty_lots
+                vega += g.vega * sign * qty_lots
+
+        rt.value_all_lots = round(total, 2) if active else None
+        rt.value_per_lot = round(per_lot, 2) if active else None
+        rt.current_combined_premium = rt.value_per_lot
+        rt.pnl = round(pnl, 2)
+        rt.delta = round(delta, 4)
+        rt.theta = round(theta, 4)
+        rt.gamma = round(gamma, 6)
+        rt.vega = round(vega, 4)
+
+    def _premium_gap_ok(self, rt: PortfolioRuntime) -> bool:
+        if not rt.config.premium_gap:
+            return True
+        legs = [l for l in rt.legs if not l.config.idle][:2]
+        if len(legs) < 2:
+            return True
+        for l in legs:
+            if not l.trading_symbol:
+                self._resolve_leg_strike(rt, l)
+        p1 = self._leg_price(rt, legs[0])
+        p2 = self._leg_price(rt, legs[1])
+        return premium_gap_ok(p1, p2, rt.config.premium_gap)
+
+    def _setup_combined_wt(self, rt: PortfolioRuntime) -> None:
+        self._refresh_values(rt)
+        cp = rt.value_per_lot
+        if cp is None:
+            return
+        wt = wait_and_trade_price(abs(cp), rt.config.extra.combined_wait_and_trade)
+        # store on runtime
+        rt._combined_wt = wt  # type: ignore
+        # sign preserve
+        if cp < 0 and wt is not None:
+            # for credit, positive WT% means wait for higher absolute credit? Doc: apply WT then wait to cross
+            val, kind = parse_value(rt.config.extra.combined_wait_and_trade)
+            if val is not None:
+                if kind == "percent":
+                    rt._combined_wt = round(cp * (1 + val / 100), 2)  # type: ignore
+                else:
+                    rt._combined_wt = round(cp + val, 2)  # type: ignore
+
+    def _check_gap_conditions(self, rt: PortfolioRuntime) -> bool:
+        symbol = rt.config.symbol
+        spot = market_data.get_spot(symbol)
+        prev = market_data.prev_close(symbol)
+        day_open = market_data.day_open(symbol)
+        gap_pct = ((day_open - prev) / prev) * 100 if prev else 0
+        e = rt.config.extra
+        if e.min_gap_up is not None and gap_pct < e.min_gap_up:
+            return False
+        if e.max_gap_up is not None and gap_pct > e.max_gap_up:
+            return False
+        if e.min_gap_down is not None and gap_pct > -abs(e.min_gap_down):
+            return False
+        if e.max_gap_down is not None and gap_pct < -abs(e.max_gap_down):
+            return False
+        if e.day_open_condition:
+            ph, pl = market_data.prev_high(symbol), market_data.prev_low(symbol)
+            cond = e.day_open_condition
+            if cond == "AbovePDH" and day_open <= ph:
+                return False
+            if cond == "BelowPDL" and day_open >= pl:
+                return False
+            if cond == "Inside" and not (pl <= day_open <= ph):
+                return False
+        return True
+
+    def _day_allowed(self, cfg: PortfolioConfig, now: datetime) -> bool:
+        """True if today is in cfg.run_on_days. Empty run_on_days → allow all days.
+        Weekends are not hard-rejected; they simply fail the membership check unless
+        run_on_days is empty (Sat/Sun are absent from DAY_MAP / DayOfWeek).
+        """
+        if not cfg.run_on_days:
+            return True
+        day = DAY_MAP.get(now.weekday())
+        if day is None:
+            return False
+        return day in cfg.run_on_days
+
+    def _premium_better_or_equal(self, current: float, entry: float) -> bool:
+        # credit (neg): current <= entry is better (more credit). Doc says entry 200 debit executes if current 200 getting better lower.
+        # For credit entry -90, current -100 is better and executes for CombinedPremium.
+        if entry < 0:
+            return current <= entry
+        return current <= entry
+
+    def _crossed(self, prev: float, cur: float, level: float) -> bool:
+        return (prev < level <= cur) or (prev > level >= cur)
+
+    def _slice_qty(self, rt: PortfolioRuntime, qty: int, lot_size: int) -> list[int]:
+        from app.market.qty_rules import resolve_lot_and_freeze, slice_quantity
+
+        lot, freeze = resolve_lot_and_freeze(rt.config.symbol)
+        lot = max(1, int(lot_size or lot))
+        cfg = rt.config.other
+        lots_per = None
+        if cfg.order_slicing.value != "NotReqd":
+            lots_per = max(1, int(cfg.lots_per_order or 1))
+        return slice_quantity(qty, lot, freeze, lots_per_order=lots_per)
+
+    def _calc_part_qty(self, leg: LegRuntime, value: str, action: str, lot_size: int) -> int:
+        from app.market.qty_rules import align_qty
+
+        val, kind = parse_value(value)
+        if val is None:
+            return 0
+        lot = max(1, int(lot_size or 1))
+        if kind == "percent":
+            base = leg.filled_qty if action == "exit" else (leg.qty or leg.filled_qty)
+            qty = int(base * val / 100)
+        else:
+            qty = int(val * lot)
+        qty = align_qty(qty, lot)
+        if action == "exit":
+            qty = min(qty, align_qty(leg.filled_qty, lot) or leg.filled_qty)
+        return qty
+
+    def _place_broker_sl(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        if not leg.sl_price or not leg.trading_symbol:
+            return
+        txn = (
+            TransactionType.SELL
+            if leg.config.transaction == TransactionType.BUY
+            else TransactionType.BUY
+        )
+        order = Order(
+            portfolio_id=rt.config.id,
+            portfolio_name=rt.config.name,
+            leg_id=leg.config.id,
+            exchange=rt.config.exchange,
+            trading_symbol=leg.trading_symbol,
+            transaction=txn,
+            option_type=leg.config.option_type,
+            product=rt.config.product,
+            order_type=OrderType.SL_LIMIT,
+            qty=leg.filled_qty,
+            price=leg.sl_price,
+            trigger_price=leg.sl_price,
+            strategy_tag=rt.config.strategy_tag,
+            is_exit=True,
+            is_sl_order=True,
+        )
+        # In simulator, leave as OPEN SL
+        order.status = __import__("app.core.enums", fromlist=["OrderStatus"]).OrderStatus.OPEN
+        order.message = "SL at broker (sim)"
+        broker.orders[order.id] = order
+        leg.sl_order_id = order.id
+
+    def _add_dynamic_hedges(self, rt: PortfolioRuntime) -> None:
+        dh = rt.config.dynamic_hedge
+        if not dh.enabled:
+            return
+        underlying = rt.underlying_price or self._underlying_price(rt.config)
+        step = dh.strike_step or instrument_master.strike_step(rt.config.symbol, rt.config.strike_step)
+        if dh.nifty_500_strikes_only and rt.config.symbol in ("NIFTY", "BANKNIFTY"):
+            step = 500
+        atm = atm_strike(underlying, step)
+        exp = rt.config.expiry or date.today()
+
+        for leg in list(rt.legs):
+            if not leg.config.hedge_required or leg.config.transaction != TransactionType.SELL:
+                continue
+            if leg.status != LegStatus.OPEN:
+                continue
+            opt = leg.config.option_type
+            best = None
+            best_px = 1e9
+            for d in range(dh.min_hedge_distance, dh.max_hedge_distance + 1):
+                strike = round_to_strike(atm + d * step, step) if opt == OptionType.CE else round_to_strike(atm - d * step, step)
+                tsym = trading_symbol(rt.config.symbol, exp, strike, opt)
+                q = market_data.quote(tsym, rt.config.symbol)
+                if not q or q.ltp > dh.max_premium:
+                    continue
+                if dh.max_bid_ask_spread and abs(q.ask - q.bid) > dh.max_bid_ask_spread:
+                    continue
+                if q.ltp < best_px:
+                    best_px = q.ltp
+                    best = (strike, tsym)
+            if not best:
+                if dh.unsatisfied_action == "StopPortfolio":
+                    self._note(rt, "Hedge not found — stopping")
+                    self._square_off_portfolio(rt, "HedgeFail")
+                    return
+                continue
+            hedge_cfg = LegConfig(
+                id=max(l.config.id for l in rt.legs) + 1,
+                transaction=TransactionType.BUY,
+                option_type=opt,
+                lots=leg.config.lots,
+                strike=best[0],
+                expiry=exp,
+            )
+            hedge = LegRuntime(config=hedge_cfg, status=LegStatus.PENDING)
+            hedge.resolved_strike = best[0]
+            hedge.trading_symbol = best[1]
+            rt.legs.append(hedge)
+            rt.config.legs.append(hedge_cfg)
+            self._enter_leg(rt, hedge)
+
+    def _tick_strategy_limits(self) -> None:
+        for tag, strat in self.strategies.items():
+            pnl = sum(
+                rt.pnl for rt in self.portfolios.values() if rt.config.strategy_tag == tag
+            )
+            strat.pnl = pnl
+            if strat.max_profit is not None and pnl >= strat.max_profit:
+                self.strategy_square_off(tag)
+            if strat.max_loss is not None and pnl <= -abs(strat.max_loss):
+                self.strategy_square_off(tag)
+            pl = strat.profit_lock
+            if pl.if_profit_reaches and pnl >= pl.if_profit_reaches and pl.lock_minimum_profit_at:
+                if not hasattr(strat, "_locked"):
+                    strat._locked = pl.lock_minimum_profit_at  # type: ignore
+                elif pnl <= strat._locked:  # type: ignore
+                    self.strategy_square_off(tag)
+
+    def _tick_user_limits(self) -> None:
+        for user in self.users.values():
+            pnl = sum(rt.pnl for rt in self.portfolios.values())
+            user.pnl = pnl
+            if user.max_profit is not None and pnl >= user.max_profit:
+                self.user_square_off(user.id)
+            if user.max_loss is not None and pnl <= -abs(user.max_loss):
+                self.user_square_off(user.id)
+
+    def _require(self, pid: str) -> PortfolioRuntime:
+        rt = self.portfolios.get(pid)
+        if not rt:
+            raise KeyError(f"Portfolio {pid} not found")
+        return rt
+
+
+engine = PortfolioEngine()
