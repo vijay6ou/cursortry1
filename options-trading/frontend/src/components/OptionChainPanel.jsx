@@ -54,7 +54,6 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     Object.fromEntries(COL_DEFS.map((c) => [c.key, c.defaultOn]))
   );
   const [basket, setBasket] = useState([]);
-  const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
 
   const activeCols = COL_DEFS.filter((c) => cols[c.key]);
@@ -114,38 +113,48 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
     return row?.[optionType] || null;
   };
 
-  const placeLegs = async (legs) => {
+  const placeLegs = (legs) => {
     if (!legs.length || !expiry) return;
-    setBusy(true);
-    setFlash(null);
-    try {
-      const body = {
-        symbol,
-        expiry,
-        lot_multiplier: 1, // qty already baked into each leg.lots
-        product,
-        legs: legs.map((l) => ({
-          trading_symbol: l.trading_symbol,
-          transaction: l.transaction,
-          option_type: l.option_type,
-          strike: l.strike,
-          lots: Math.max(1, Number(l.lots) || 1),
-          exchange_instrument_id: l.exchange_instrument_id || undefined,
-        })),
-        confirm: isLive ? LIVE_PHRASE : undefined,
-      };
-      const res = await api.quickTrade(body);
-      const msg = `Placed ${res.count} leg(s) · ${product}`;
-      setFlash({ ok: res.ok, text: msg });
-      onNotify?.({ ok: res.ok, text: msg });
-      setBasket([]);
-    } catch (e) {
-      const text = e.message || String(e);
-      setFlash({ ok: false, text });
-      onNotify?.({ ok: false, text });
-    } finally {
-      setBusy(false);
-    }
+    // Fire-and-forget: keep chain clickable for multi-order punching
+    const body = {
+      symbol,
+      expiry,
+      lot_multiplier: 1, // qty already baked into each leg.lots
+      product,
+      legs: legs.map((l) => ({
+        trading_symbol: l.trading_symbol,
+        transaction: l.transaction,
+        option_type: l.option_type,
+        strike: l.strike,
+        lots: Math.max(1, Number(l.lots) || 1),
+        exchange_instrument_id: l.exchange_instrument_id || undefined,
+      })),
+      confirm: isLive ? LIVE_PHRASE : undefined,
+    };
+    setBasket([]);
+    api
+      .quickTrade(body)
+      .then((res) => {
+        if (!res.ok) {
+          const failed = (res.orders || [])
+            .filter((o) => String(o.status || "").toUpperCase() === "REJECTED")
+            .map((o) => `${o.trading_symbol || "?"}: ${o.message || o.status}`)
+            .join(" · ");
+          const text = failed || `Quick trade failed · ${res.count || 0} leg(s)`;
+          setFlash({ ok: false, text });
+          setTimeout(() => setFlash((f) => (f && f.text === text ? null : f)), 5000);
+          onNotify?.({ ok: false, text });
+        } else {
+          setFlash(null);
+          onNotify?.({ ok: true, text: `Placed ${res.count} leg(s)` });
+        }
+      })
+      .catch((e) => {
+        const text = e.message || String(e);
+        setFlash({ ok: false, text });
+        setTimeout(() => setFlash((f) => (f && f.text === text ? null : f)), 5000);
+        onNotify?.({ ok: false, text });
+      });
   };
 
   const onBsClick = (sideObj, optionType, transaction) => {
@@ -333,7 +342,7 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                         <button
                           type="button"
                           className={`bs buy ${isSelected(r.CE, "BUY") ? "sel" : ""}`}
-                          disabled={busy || !r.CE}
+                          disabled={!r.CE}
                           onClick={() => onBsClick(r.CE, "CE", "BUY")}
                         >
                           B
@@ -341,7 +350,7 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                         <button
                           type="button"
                           className={`bs sell ${isSelected(r.CE, "SELL") ? "sel" : ""}`}
-                          disabled={busy || !r.CE}
+                          disabled={!r.CE}
                           onClick={() => onBsClick(r.CE, "CE", "SELL")}
                         >
                           S
@@ -373,7 +382,7 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                         <button
                           type="button"
                           className={`bs buy ${isSelected(r.PE, "BUY") ? "sel" : ""}`}
-                          disabled={busy || !r.PE}
+                          disabled={!r.PE}
                           onClick={() => onBsClick(r.PE, "PE", "BUY")}
                         >
                           B
@@ -381,7 +390,7 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                         <button
                           type="button"
                           className={`bs sell ${isSelected(r.PE, "SELL") ? "sel" : ""}`}
-                          disabled={busy || !r.PE}
+                          disabled={!r.PE}
                           onClick={() => onBsClick(r.PE, "PE", "SELL")}
                         >
                           S
@@ -418,10 +427,10 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={busy || !basket.length}
+                  disabled={!basket.length}
                   onClick={() => placeLegs(basket)}
                 >
-                  {busy ? "Placing…" : `Place ${basket.length || ""} leg${basket.length === 1 ? "" : "s"}`}
+                  {`Place ${basket.length || ""} leg${basket.length === 1 ? "" : "s"}`}
                 </button>
               </div>
             </div>

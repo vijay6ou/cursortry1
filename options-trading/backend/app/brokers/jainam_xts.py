@@ -743,10 +743,10 @@ class JainamBroker:
     def register_instrument(self, trading_symbol: str, exchange_instrument_id: int) -> None:
         self.instrument_ids[trading_symbol] = int(exchange_instrument_id)
 
-    def place_order(self, order: Order) -> Order:
-        with self._lock:
-            from app.market.qty_rules import infer_underlying, normalize_order_qty
+    def place_order(self, order: Order, wait_fill: bool = True) -> Order:
+        from app.market.qty_rules import infer_underlying, normalize_order_qty
 
+        with self._lock:
             iid = self.instrument_ids.get(order.trading_symbol)
             if iid is None:
                 try:
@@ -771,65 +771,74 @@ class JainamBroker:
                 )
                 self.orders[order.id] = order
                 return order
+            iid_i = int(iid)
 
-            if len(slices) == 1:
-                order.qty = slices[0]
-                return self._place_single_locked(order, int(iid))
+        if len(slices) == 1:
+            order.qty = slices[0]
+            return self._place_single(order, iid_i, wait_fill=wait_fill)
 
-            # Auto-slice above freeze qty into lot-legal child orders
-            parent_id = order.id
-            filled_total = 0
-            avg_sum = 0.0
-            messages: list[str] = []
-            last_status = OrderStatus.REJECTED
-            for i, sq in enumerate(slices):
-                child = order.model_copy(deep=True)
-                child.id = f"{parent_id}-s{i}"
-                child.qty = sq
-                child.filled_qty = 0
-                child.avg_price = None
-                child.status = OrderStatus.PENDING
-                child.message = ""
-                placed = self._place_single_locked(child, int(iid))
-                messages.append(f"{sq}:{placed.status.value}:{placed.message}")
-                last_status = placed.status
-                if placed.status == OrderStatus.COMPLETE and placed.filled_qty > 0:
-                    filled_total += placed.filled_qty
-                    avg_sum += (placed.avg_price or 0) * placed.filled_qty
-                elif placed.status == OrderStatus.REJECTED and filled_total <= 0:
-                    order.status = OrderStatus.REJECTED
-                    order.message = (
-                        f"Slice rejected (lot={lot} freeze={freeze}): {placed.message}"
-                    )
-                    order.qty = sum(slices)
+        # Auto-slice above freeze qty into lot-legal child orders
+        parent_id = order.id
+        filled_total = 0
+        avg_sum = 0.0
+        messages: list[str] = []
+        last_status = OrderStatus.REJECTED
+        for i, sq in enumerate(slices):
+            child = order.model_copy(deep=True)
+            child.id = f"{parent_id}-s{i}"
+            child.qty = sq
+            child.filled_qty = 0
+            child.avg_price = None
+            child.status = OrderStatus.PENDING
+            child.message = ""
+            placed = self._place_single(child, iid_i, wait_fill=wait_fill)
+            messages.append(f"{sq}:{placed.status.value}:{placed.message}")
+            last_status = placed.status
+            if placed.status == OrderStatus.COMPLETE and placed.filled_qty > 0:
+                filled_total += placed.filled_qty
+                avg_sum += (placed.avg_price or 0) * placed.filled_qty
+            elif placed.status == OrderStatus.REJECTED and filled_total <= 0:
+                order.status = OrderStatus.REJECTED
+                order.message = (
+                    f"Slice rejected (lot={lot} freeze={freeze}): {placed.message}"
+                )
+                order.qty = sum(slices)
+                with self._lock:
                     self.orders[order.id] = order
-                    return order
-                else:
-                    # stop placing further slices on non-complete
+                return order
+            elif placed.status == OrderStatus.REJECTED:
+                break
+            elif not wait_fill and placed.status != OrderStatus.REJECTED:
+                # Ack-only path: count slice as accepted qty
+                filled_total += sq
+            else:
+                # stop placing further slices on non-complete when waiting for fills
+                if wait_fill:
                     break
 
-            order.qty = sum(slices)
-            order.filled_qty = filled_total
-            order.avg_price = (avg_sum / filled_total) if filled_total else None
-            if filled_total >= order.qty:
-                order.status = OrderStatus.COMPLETE
-            elif filled_total > 0:
-                order.status = OrderStatus.PARTIAL
-            else:
-                order.status = last_status
-            order.message = (
-                f"Sliced {len(slices)}x (lot={lot} freeze≤{freeze}): "
-                + "; ".join(messages)
-            )
-            order.updated_at = datetime.utcnow()
+        order.qty = sum(slices)
+        order.filled_qty = filled_total if wait_fill else (filled_total if filled_total else 0)
+        order.avg_price = (avg_sum / filled_total) if wait_fill and filled_total else None
+        if not wait_fill and last_status != OrderStatus.REJECTED:
+            order.status = OrderStatus.OPEN
+            order.filled_qty = 0
+        elif filled_total >= order.qty:
+            order.status = OrderStatus.COMPLETE
+        elif filled_total > 0:
+            order.status = OrderStatus.PARTIAL
+        else:
+            order.status = last_status
+        order.message = (
+            f"Sliced {len(slices)}x (lot={lot} freeze≤{freeze}): "
+            + "; ".join(messages)
+        )
+        order.updated_at = datetime.utcnow()
+        with self._lock:
             self.orders[order.id] = order
-            if order.status in (OrderStatus.COMPLETE, OrderStatus.PARTIAL) and filled_total > 0:
-                # Position already updated per child; ensure aggregate mirrors filled total
-                pass
-            return order
+        return order
 
-    def _place_single_locked(self, order: Order, iid: int) -> Order:
-        """Place one gateway order. Caller must hold self._lock."""
+    def _place_single(self, order: Order, iid: int, wait_fill: bool = True) -> Order:
+        """Place one gateway order. Does not hold the broker lock during HTTP."""
         try:
             result = self.client.place_order(
                 exchange_segment=EXCHANGE_SEGMENT.get(order.exchange, order.exchange.value),
@@ -846,7 +855,8 @@ class JainamBroker:
             order.status = OrderStatus.REJECTED
             order.message = str(exc)
             order.updated_at = datetime.utcnow()
-            self.orders[order.id] = order
+            with self._lock:
+                self.orders[order.id] = order
             return order
 
         app_id = (
@@ -859,9 +869,13 @@ class JainamBroker:
         if app_id:
             order.id = str(app_id)
         order.updated_at = datetime.utcnow()
-        self.orders[order.id] = order
+        with self._lock:
+            self.orders[order.id] = order
 
-        # Poll briefly for fill
+        if not wait_fill:
+            return order
+
+        # Poll briefly for fill (portfolio engine path)
         try:
             hist = self.client.get_order_history(order.id)
             self._apply_history(order, hist)
@@ -869,8 +883,13 @@ class JainamBroker:
             logger.warning("Order history poll failed: %s", exc)
 
         if order.status == OrderStatus.COMPLETE:
-            self._update_position(order)
+            with self._lock:
+                self._update_position(order)
         return order
+
+    def _place_single_locked(self, order: Order, iid: int) -> Order:
+        """Back-compat wrapper."""
+        return self._place_single(order, iid, wait_fill=True)
 
     def _apply_history(self, order: Order, hist: list[dict]) -> None:
         if not hist:
@@ -1247,6 +1266,12 @@ class JainamBroker:
         elif action == "part_entry":
             qty = self._resolve_part_qty(open_qty, value, "entry", lot)
             side = pos.transaction.value
+        elif action == "buy":
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
+            side = "BUY"
+        elif action == "sell":
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
+            side = "SELL"
         else:
             raise JainamAPIError(f"Unknown action {action}")
         if qty <= 0:
@@ -1265,9 +1290,13 @@ class JainamBroker:
             product=pos.product,
             order_type=OrderType.MARKET,
             qty=qty,
-            is_exit=action in ("part_exit", "squareoff"),
+            is_exit=action in ("part_exit", "squareoff")
+            or (
+                (action == "sell" and pos.transaction == TransactionType.BUY)
+                or (action == "buy" and pos.transaction == TransactionType.SELL)
+            ),
         )
-        placed = self.place_order(order)
+        placed = self.place_order(order, wait_fill=False)
         return {
             "ok": placed.status != OrderStatus.REJECTED,
             "order": placed.model_dump(mode="json"),
@@ -1509,7 +1538,7 @@ class JainamBroker:
             qty=qty,
             is_exit=False,
         )
-        placed = self.place_order(entry)
+        placed = self.place_order(entry, wait_fill=False)
         return {
             "ok": placed.status != OrderStatus.REJECTED,
             "exit": exit_res,

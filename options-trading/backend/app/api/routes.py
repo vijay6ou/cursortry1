@@ -695,7 +695,7 @@ def quick_trade(req: QuickTradeRequest):
             iid = leg.exchange_instrument_id
             if iid:
                 jainam_broker.register_instrument(tsym, int(iid))
-            placed = jainam_broker.place_order(order)
+            placed = jainam_broker.place_order(order, wait_fill=False)
         else:
             placed = broker.place_order(order)
         results.append(placed.model_dump(mode="json"))
@@ -736,8 +736,8 @@ def position_action(req: PositionActionRequest):
     """Part exit/entry, square-off, or roll a position (LIVE or SIM portfolio leg)."""
     settings = get_settings()
     action = (req.action or "").strip().lower()
-    if action not in ("part_exit", "part_entry", "squareoff", "roll"):
-        raise HTTPException(400, "action must be part_exit|part_entry|squareoff|roll")
+    if action not in ("buy", "sell", "part_exit", "part_entry", "squareoff", "roll"):
+        raise HTTPException(400, "action must be buy|sell|part_exit|part_entry|squareoff|roll")
 
     steps = max(1, min(5, int(req.steps or 1)))
 
@@ -753,7 +753,7 @@ def position_action(req: PositionActionRequest):
                 option_type=req.option_type,
                 strike=req.strike,
                 expiry=req.expiry,
-                roll_mode=req.roll_mode or "next_expiry",
+                roll_mode=req.roll_mode or "closer_atm",
                 steps=steps,
                 dry_run=True,
             )
@@ -781,6 +781,13 @@ def position_action(req: PositionActionRequest):
                         req.value,
                         "exit" if action == "part_exit" else "entry",
                     ).model_dump(mode="json")
+                if action in ("buy", "sell"):
+                    return broker.adjust_position(
+                        trading_symbol=req.trading_symbol,
+                        action=action,
+                        value=req.value or "100%",
+                        portfolio_id=req.portfolio_id,
+                    )
                 raise HTTPException(400, "Roll is only supported in LIVE mode currently")
             except HTTPException:
                 raise
@@ -820,7 +827,7 @@ def position_action(req: PositionActionRequest):
                     option_type=req.option_type,
                     strike=req.strike,
                     expiry=req.expiry,
-                    roll_mode=req.roll_mode or "next_expiry",
+                    roll_mode=req.roll_mode or "closer_atm",
                     steps=steps,
                     dry_run=False,
                 )

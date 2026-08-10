@@ -190,6 +190,7 @@ export default function App({ onLock }) {
   const [selectedId, setSelectedId] = useState(null);
   const [msg, setMsg] = useState(null);
   const [err, setErr] = useState(null);
+  const [failToasts, setFailToasts] = useState([]);
   const [editorTab, setEditorTab] = useState("entry");
   const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -205,17 +206,29 @@ export default function App({ onLock }) {
 
   const flash = (text, isErr = false) => {
     if (isErr) {
-      setErr(text);
-      setMsg(null);
-    } else {
-      setMsg(text);
-      setErr(null);
+      pushFailToast(text);
+      return;
     }
+    setMsg(text);
+    setErr(null);
     setTimeout(() => {
       setMsg(null);
       setErr(null);
-    }, 4000);
+    }, 2500);
   };
+
+  const pushFailToast = (text) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setFailToasts((t) => [...t.slice(-7), { id, text: String(text || "Order failed") }]);
+    setTimeout(() => {
+      setFailToasts((t) => t.filter((x) => x.id !== id));
+    }, 5200);
+  };
+
+  const softBooks = useCallback(() => {
+    api.orders().then(setOrders).catch(() => {});
+    api.positions().then(setPositions).catch(() => {});
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -592,36 +605,70 @@ export default function App({ onLock }) {
           ? "conn-degraded"
           : "conn-dead";
 
-  const runPosAction = async (p, action, valueOverride, extra = {}) => {
+  const runPosAction = (p, action, valueOverride, extra = {}) => {
     const value =
       valueOverride ||
       posDraft[p.trading_symbol]?.value ||
-      (action === "squareoff" || action === "roll" ? "100%" : "1");
-    await act(async () => {
-      const body = {
-        action,
-        trading_symbol: p.trading_symbol,
-        portfolio_id: p.portfolio_id,
-        leg_id: p.leg_id || null,
-        value,
-        exchange: p.exchange,
-        exchange_instrument_id: p.exchange_instrument_id,
-        transaction: p.transaction,
-        product: p.product,
-        option_type: p.option_type,
-        strike: p.strike,
-        expiry: p.expiry,
-        roll_mode: extra.roll_mode || "next_expiry",
-        steps: extra.steps || 1,
-      };
-      if (broker?.is_live) body.confirm = LIVE_PHRASE;
-      return api.positionAction(body);
-    }, `${action}${extra.roll_mode ? `:${extra.roll_mode}` : ""} ${p.trading_symbol}`);
-    await refresh();
+      (action === "squareoff" || action === "roll" ? "100%" : "50%");
+    const body = {
+      action,
+      trading_symbol: p.trading_symbol,
+      portfolio_id: p.portfolio_id,
+      leg_id: p.leg_id || null,
+      value,
+      exchange: p.exchange,
+      exchange_instrument_id: p.exchange_instrument_id,
+      transaction: p.transaction,
+      product: p.product,
+      option_type: p.option_type,
+      strike: p.strike,
+      expiry: p.expiry,
+      roll_mode: extra.roll_mode || "closer_atm",
+      steps: extra.steps || 1,
+    };
+    if (broker?.is_live) body.confirm = LIVE_PHRASE;
+
+    // Fire-and-forget: never block Positions UI; toast only on failure
+    return api
+      .positionAction(body)
+      .then((res) => {
+        if (res && res.ok === false) {
+          const reason =
+            res.order?.message ||
+            res.message ||
+            res.detail ||
+            `${action} rejected for ${p.trading_symbol}`;
+          pushFailToast(`${action.toUpperCase()} failed · ${p.trading_symbol}: ${reason}`);
+        }
+        softBooks();
+        return res;
+      })
+      .catch((e) => {
+        pushFailToast(
+          `${action.toUpperCase()} failed · ${p.trading_symbol}: ${e.message || e}`
+        );
+        softBooks();
+        throw e;
+      });
   };
 
   return (
     <div className="app">
+      <div className="fail-toast-stack" aria-live="polite">
+        {failToasts.map((t) => (
+          <div key={t.id} className="fail-toast">
+            <strong>Order failed</strong>
+            <span>{t.text}</span>
+            <button
+              type="button"
+              className="fail-toast-x"
+              onClick={() => setFailToasts((all) => all.filter((x) => x.id !== t.id))}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+      </div>
       <header className="topbar">
         <div className="brand">
           <h1>
@@ -1698,12 +1745,10 @@ export default function App({ onLock }) {
           }
           onNotify={({ ok, text }) => {
             if (ok) {
-              setMsg(text);
-              setErr(null);
-              api.orders().then(setOrders).catch(() => {});
-              api.positions().then(setPositions).catch(() => {});
+              softBooks();
             } else {
-              setErr(text);
+              pushFailToast(text);
+              softBooks();
             }
           }}
         />

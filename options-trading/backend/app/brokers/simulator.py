@@ -251,6 +251,12 @@ class SimulatorBroker:
         elif action == "part_entry":
             qty = self._resolve_part_qty(open_qty, value, "entry", lot)
             side = pos.transaction
+        elif action == "buy":
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
+            side = TransactionType.BUY
+        elif action == "sell":
+            qty = self._resolve_part_qty(open_qty, value, "entry", lot)
+            side = TransactionType.SELL
         else:
             raise ValueError(f"Unknown action {action}")
         if qty <= 0:
@@ -269,7 +275,11 @@ class SimulatorBroker:
             product=pos.product or Product.NRML,
             order_type=OrderType.MARKET,
             qty=qty,
-            is_exit=action in ("part_exit", "squareoff"),
+            is_exit=action in ("part_exit", "squareoff")
+            or (
+                (action == "sell" and pos.transaction == TransactionType.BUY)
+                or (action == "buy" and pos.transaction == TransactionType.SELL)
+            ),
             strategy_tag=pos.strategy_tag or "CHAIN",
         )
         placed = self.place_order(order)

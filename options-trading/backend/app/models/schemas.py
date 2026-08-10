@@ -569,7 +569,7 @@ class PartEntryExitRequest(BaseModel):
 class PositionActionRequest(BaseModel):
     """Quick actions on an open position (SIM engine leg or LIVE broker net)."""
 
-    action: str  # part_exit | part_entry | squareoff | roll
+    action: str  # buy | sell | part_exit | part_entry | squareoff | roll
     trading_symbol: str
     portfolio_id: Optional[str] = None
     leg_id: Optional[int] = None
@@ -581,8 +581,8 @@ class PositionActionRequest(BaseModel):
     option_type: Optional[str] = None
     strike: Optional[float] = None
     expiry: Optional[str] = None  # ISO date of current leg
-    # next_expiry | closer_atm | farther_atm
-    roll_mode: Optional[str] = "next_expiry"
+    # closer_atm | farther_atm (next_expiry removed from UI)
+    roll_mode: Optional[str] = "closer_atm"
     steps: int = 1  # strike steps toward/away from ATM (1..5)
     dry_run: bool = False  # preview only — no orders
     confirm: Optional[str] = None  # required for LIVE
