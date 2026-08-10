@@ -72,7 +72,20 @@ def set_trading_mode(req: ModeRequest):
             f"LIVE mode requires confirm='{settings.live_confirm_phrase}' — real money orders",
         )
     os.environ["TRADING_MODE"] = mode
-    # persist into process .env memory
+    # Persist to .env — restarts/deploys must not silently fall back to SIM
+    # (LIVE keys are in .env, so boot auto-relogins and the feed recovers).
+    try:
+        from pathlib import Path
+
+        env_path = Path(__file__).resolve().parents[2] / ".env"
+        lines = []
+        if env_path.exists():
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+        lines = [l for l in lines if not l.startswith("TRADING_MODE=")]
+        lines.append(f"TRADING_MODE={mode}")
+        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
     reload_settings()
     from app.brokers.runtime import runtime
 
