@@ -1,15 +1,18 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
+import HelpTip from "./HelpTip";
 
 /** IST session window for chart axis 09:15 → 15:40 */
 const SESSION_START = 9 * 60 + 15;
 const SESSION_END = 15 * 60 + 40;
 
 const RANGES = [
-  ["FULL", "Full day", null],
-  ["2H", "2h", 120],
-  ["1H", "1h", 60],
-  ["30M", "30m", 30],
-  ["15M", "15m", 15],
+  ["FULL", "Full day", null, "Entire session 09:15 → 15:40 IST"],
+  ["4H", "4h", 240, "Last 4 hours of ticks"],
+  ["2H", "2h", 120, "Last 2 hours of ticks"],
+  ["1H", "1h", 60, "Last 60 minutes"],
+  ["30M", "30m", 30, "Last 30 minutes"],
+  ["15M", "15m", 15, "Last 15 minutes"],
+  ["5M", "5m", 5, "Last 5 minutes — tick detail"],
 ];
 
 export function nowIstParts(d = new Date()) {
@@ -60,18 +63,22 @@ export function recordPnlSample(samples, pnl, d = new Date()) {
 }
 
 function fmtAxisMinute(m) {
-  const h = Math.floor(m / 60);
-  const mm = Math.floor(m % 60);
-  return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  const totalSec = Math.round(m * 60);
+  const h = Math.floor(totalSec / 3600);
+  const mm = Math.floor((totalSec % 3600) / 60);
+  const ss = totalSec % 60;
+  if (ss === 0) return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
 /**
- * Live broker Net PnL / MTM — tick-by-tick, with time filters, drawdown
- * curve and session stats.
+ * Live broker Net PnL / MTM — tick-by-tick, rich time filters, crosshair X/Y.
  */
-export default function NetPnlChart({ samples, fmt, height = 240 }) {
+export default function NetPnlChart({ samples, fmt, height = 280 }) {
   const [range, setRange] = useState("FULL");
   const [showDD, setShowDD] = useState(true);
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
 
   const day = nowIstParts().date;
   const allTicks = useMemo(
@@ -82,8 +89,6 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
     [samples, day]
   );
 
-  // Running peak → drawdown series over the FULL session (so DD is true even
-  // when a shorter window is displayed)
   const withDD = useMemo(() => {
     let peak = -Infinity;
     return allTicks.map((s) => {
@@ -93,9 +98,7 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
   }, [allTicks]);
 
   const rangeMin = RANGES.find((r) => r[0] === range)?.[2] ?? null;
-  const lastMinute = withDD.length
-    ? withDD[withDD.length - 1].minute
-    : istMinutes();
+  const lastMinute = withDD.length ? withDD[withDD.length - 1].minute : istMinutes();
   const winStart = rangeMin != null ? Math.max(SESSION_START, lastMinute - rangeMin) : SESSION_START;
   const winEnd = rangeMin != null ? Math.max(winStart + 1, lastMinute) : SESSION_END;
 
@@ -111,12 +114,12 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
     const hi = Math.max(...vals);
     const lo = Math.min(...vals);
     const maxDD = Math.min(...withDD.map((s) => s.dd), 0);
-    return { last, hi, lo, maxDD };
+    return { last, hi, lo, maxDD, count: allTicks.length };
   }, [allTicks, withDD]);
 
   const w = 920;
   const h = height;
-  const pad = { l: 58, r: 16, t: 14, b: 34 };
+  const pad = { l: 62, r: 18, t: 16, b: 36 };
   const innerW = w - pad.l - pad.r;
   const innerH = h - pad.t - pad.b;
 
@@ -142,7 +145,6 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
         .map((p, idx) => `${idx === 0 ? "M" : "L"}${xAt(p.minute).toFixed(1)},${yAt(p.dd).toFixed(1)}`)
         .join(" ")
     : "";
-  // Drawdown filled area (down from zero line)
   const ddArea =
     showDD && ticks.length
       ? `M${xAt(ticks[0].minute).toFixed(1)},${yAt(0).toFixed(1)} ` +
@@ -153,37 +155,89 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
   const zeroY = yAt(0);
   const last = ticks.length ? ticks[ticks.length - 1] : null;
   const xTicks = [];
-  const stepM = spanM > 240 ? 30 : spanM > 90 ? 15 : 5;
+  const stepM = spanM > 240 ? 30 : spanM > 90 ? 15 : spanM > 20 ? 5 : 1;
   for (let m = Math.ceil(winStart / stepM) * stepM; m <= winEnd; m += stepM) xTicks.push(m);
+
+  const onMove = (e) => {
+    if (!ticks.length || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * w;
+    const minute = winStart + ((px - pad.l) / innerW) * spanM;
+    if (minute < winStart || minute > winEnd) {
+      setHover(null);
+      return;
+    }
+    let best = ticks[0];
+    let bestDist = Math.abs(ticks[0].minute - minute);
+    for (let i = 1; i < ticks.length; i++) {
+      const d = Math.abs(ticks[i].minute - minute);
+      if (d < bestDist) {
+        best = ticks[i];
+        bestDist = d;
+      }
+    }
+    setHover({
+      ...best,
+      x: xAt(best.minute),
+      y: yAt(best.pnl),
+      yDd: yAt(best.dd),
+    });
+  };
+
+  const readoutLeft = hover
+    ? Math.min(Math.max(hover.x + 12, pad.l), w - pad.r - 168)
+    : 0;
+  const readoutTop = hover ? Math.max(pad.t, hover.y - 52) : 0;
 
   return (
     <div className="pnl-chart-wrap">
       <div className="pnl-chart-head">
-        <strong>Net PnL · live MTM (tick-by-tick)</strong>
+        <div className="pnl-chart-title-row">
+          <strong>Net PnL · live MTM</strong>
+          <HelpTip
+            title="Net PnL chart"
+            how="Tick-by-tick broker MTM for today's IST session. Hover the chart to read exact time (X) and PnL (Y). Use the time filters to zoom the window."
+            steps={[
+              "FULL = whole session 09:15–15:40 IST",
+              "5m / 15m / … zoom into the latest window",
+              "Drawdown shows distance below the running peak",
+            ]}
+          />
+        </div>
         <span className="muted">
           Broker terminal · IST {fmtAxisMinute(winStart)} → {fmtAxisMinute(Math.min(winEnd, SESSION_END))} ·{" "}
           {ticks.length} ticks
+          {stats ? ` · ${stats.count} today` : ""}
         </span>
       </div>
+
       <div className="pnl-chart-tools">
-        {RANGES.map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className={`pct-chip ${range === id ? "active" : ""}`}
-            onClick={() => setRange(id)}
-          >
-            {label}
-          </button>
-        ))}
-        <button
-          type="button"
-          className={`pct-chip roll ${showDD ? "active" : ""}`}
-          title="Toggle drawdown curve (distance below the running peak)"
-          onClick={() => setShowDD((v) => !v)}
+        <div className="pnl-range-bar" role="group" aria-label="Time filter">
+          <span className="pnl-range-label">Time</span>
+          {RANGES.map(([id, label, , tip]) => (
+            <HelpTip key={id} title={`Time filter · ${label}`} how={tip} placement="below">
+              <button
+                type="button"
+                className={`pct-chip pnl-range-chip ${range === id ? "active" : ""}`}
+                onClick={() => setRange(id)}
+              >
+                {label}
+              </button>
+            </HelpTip>
+          ))}
+        </div>
+        <HelpTip
+          title="Drawdown curve"
+          how="Dashed red line = how far Net PnL sits below the session peak (max adverse excursion). Toggle off to focus on raw MTM."
         >
-          Drawdown
-        </button>
+          <button
+            type="button"
+            className={`pct-chip roll ${showDD ? "active" : ""}`}
+            onClick={() => setShowDD((v) => !v)}
+          >
+            Drawdown
+          </button>
+        </HelpTip>
         {stats && (
           <span className="pnl-stats mono">
             <span className={stats.last >= 0 ? "pnl-pos" : "pnl-neg"}>
@@ -196,58 +250,129 @@ export default function NetPnlChart({ samples, fmt, height = 240 }) {
           </span>
         )}
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} className="pnl-chart" role="img" aria-label="Net PnL tick chart">
-        <line
-          x1={pad.l}
-          x2={w - pad.r}
-          y1={zeroY}
-          y2={zeroY}
-          stroke="rgba(120,130,140,0.45)"
-          strokeDasharray="4 4"
-        />
-        {[maxV, 0, minV].map((v, i) => (
-          <text key={i} x={pad.l - 8} y={yAt(v) + 4} textAnchor="end" className="pnl-chart-label">
-            {fmt ? fmt(v, 0) : Math.round(v)}
-          </text>
-        ))}
-        {xTicks.map((m) => (
-          <text key={m} x={xAt(m)} y={h - 8} textAnchor="middle" className="pnl-chart-label">
-            {fmtAxisMinute(m)}
-          </text>
-        ))}
-        {ddArea && <path d={ddArea} fill="rgba(180, 35, 24, 0.10)" stroke="none" />}
-        {ddPath && (
-          <path
-            d={ddPath}
-            fill="none"
-            stroke="rgba(180, 35, 24, 0.55)"
-            strokeWidth="1.1"
-            strokeDasharray="3 2"
+
+      <div className="pnl-chart-stage">
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${w} ${h}`}
+          className="pnl-chart"
+          role="img"
+          aria-label="Net PnL tick chart"
+          onMouseMove={onMove}
+          onMouseLeave={() => setHover(null)}
+        >
+          <rect
+            x={pad.l}
+            y={pad.t}
+            width={innerW}
+            height={innerH}
+            fill="transparent"
+            className="pnl-chart-hit"
           />
-        )}
-        {pnlPath && (
-          <path
-            d={pnlPath}
-            fill="none"
-            stroke={last && last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
-            strokeWidth="1.8"
-            strokeLinejoin="round"
-            strokeLinecap="round"
+          <line
+            x1={pad.l}
+            x2={w - pad.r}
+            y1={zeroY}
+            y2={zeroY}
+            stroke="rgba(120,130,140,0.45)"
+            strokeDasharray="4 4"
           />
-        )}
-        {last && (
-          <circle
-            cx={xAt(last.minute)}
-            cy={yAt(last.pnl)}
-            r="3.2"
-            fill={last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
+          {[maxV, 0, minV].map((v, i) => (
+            <text key={i} x={pad.l - 8} y={yAt(v) + 4} textAnchor="end" className="pnl-chart-label">
+              {fmt ? fmt(v, 0) : Math.round(v)}
+            </text>
+          ))}
+          {xTicks.map((m) => (
+            <text key={m} x={xAt(m)} y={h - 8} textAnchor="middle" className="pnl-chart-label">
+              {fmtAxisMinute(m)}
+            </text>
+          ))}
+          {ddArea && <path d={ddArea} fill="rgba(180, 35, 24, 0.10)" stroke="none" />}
+          {ddPath && (
+            <path
+              d={ddPath}
+              fill="none"
+              stroke="rgba(180, 35, 24, 0.55)"
+              strokeWidth="1.1"
+              strokeDasharray="3 2"
+            />
+          )}
+          {pnlPath && (
+            <path
+              d={pnlPath}
+              fill="none"
+              stroke={last && last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
+              strokeWidth="1.8"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+          {last && (
+            <circle
+              cx={xAt(last.minute)}
+              cy={yAt(last.pnl)}
+              r="3.2"
+              fill={last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
+            />
+          )}
+          {hover && (
+            <g className="pnl-crosshair" pointerEvents="none">
+              <line
+                x1={hover.x}
+                x2={hover.x}
+                y1={pad.t}
+                y2={h - pad.b}
+                stroke="rgba(40,55,70,0.55)"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <line
+                x1={pad.l}
+                x2={w - pad.r}
+                y1={hover.y}
+                y2={hover.y}
+                stroke="rgba(40,55,70,0.35)"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <circle
+                cx={hover.x}
+                cy={hover.y}
+                r="4.5"
+                fill={hover.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
+                stroke="#fff"
+                strokeWidth="1.5"
+              />
+              {showDD && (
+                <circle
+                  cx={hover.x}
+                  cy={hover.yDd}
+                  r="3"
+                  fill="rgba(180, 35, 24, 0.85)"
+                  stroke="#fff"
+                  strokeWidth="1"
+                />
+              )}
+            </g>
+          )}
+        </svg>
+        {hover && (
+          <div
+            className="pnl-hover-readout mono"
+            style={{ left: `${(readoutLeft / w) * 100}%`, top: `${(readoutTop / h) * 100}%` }}
           >
-            <title>
-              {fmtAxisMinute(last.minute)} · {fmt ? fmt(last.pnl) : last.pnl}
-            </title>
-          </circle>
+            <div className="pnl-hover-x">X · {fmtAxisMinute(hover.minute)} IST</div>
+            <div className={`pnl-hover-y ${hover.pnl >= 0 ? "pnl-pos" : "pnl-neg"}`}>
+              Y · Net PnL {fmt ? fmt(hover.pnl) : hover.pnl}
+            </div>
+            {showDD && (
+              <div className="pnl-hover-dd pnl-neg">
+                DD {fmt ? fmt(hover.dd) : hover.dd}
+              </div>
+            )}
+          </div>
         )}
-      </svg>
+      </div>
       {!ticks.length && (
         <div className="muted" style={{ padding: "4px 2px 8px" }}>
           Waiting for live broker MTM ticks during market hours…

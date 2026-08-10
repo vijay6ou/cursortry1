@@ -1,6 +1,23 @@
 import React, { useMemo, useState } from "react";
+import HelpTip from "./HelpTip";
 
-const SKIP_KEYS = new Set(["raw_json"]);
+const SKIP_KEYS = new Set([
+  "raw_json",
+  "failure_reason",
+  "error",
+  "summary",
+  "http_status",
+  "method",
+  "endpoint",
+  "response_body",
+  "result_status",
+  "rejected_legs",
+  "messages",
+  "messages_tail",
+  "phase",
+  "stack",
+  "name",
+]);
 
 function fmtVal(v) {
   if (v == null || v === "") return null;
@@ -68,7 +85,11 @@ function kvLines(obj, prefix = "") {
       k === "summary" ||
       k === "net_pnl" ||
       k === "messages_tail" ||
-      k === "broker"
+      k === "messages" ||
+      k === "rejected_legs" ||
+      k === "broker" ||
+      k === "legs_before" ||
+      k === "config_legs"
     ) {
       continue;
     }
@@ -108,7 +129,17 @@ function kvLines(obj, prefix = "") {
 function detailLines(entry) {
   const d = entry.details || {};
   const lines = [];
-  if (d.summary) lines.push(String(d.summary));
+  if (d.failure_reason) lines.push(`REASON · ${d.failure_reason}`);
+  else if (d.summary) lines.push(String(d.summary));
+  if (d.error && d.error !== d.failure_reason && d.error !== d.summary) {
+    lines.push(`error: ${d.error}`);
+  }
+  if (d.http_status != null) {
+    lines.push(
+      [`HTTP ${d.http_status}`, d.method, d.endpoint].filter(Boolean).join(" · ")
+    );
+  }
+  if (d.result_status) lines.push(`result status: ${d.result_status}`);
 
   if (d.portfolio_name || d.portfolio_id) {
     lines.push(
@@ -144,8 +175,19 @@ function detailLines(entry) {
     );
   }
 
+  if (d.rejected_legs?.length) {
+    lines.push(`rejected legs (${d.rejected_legs.length}):`);
+    for (const leg of d.rejected_legs) {
+      const notes = Array.isArray(leg.notes) ? leg.notes.slice(-3).join(" | ") : null;
+      lines.push(`  ✗ ${legLine(leg)}${notes ? ` · ${notes}` : ""}`);
+    }
+  }
   if (d.legs?.length) {
     for (const leg of d.legs) lines.push(legLine(leg));
+  }
+  const msgs = d.messages?.length ? d.messages : d.messages_tail;
+  if (msgs?.length) {
+    for (const m of msgs.slice(-8)) lines.push(`msg: ${m}`);
   }
   if (d.orders?.length) {
     for (const o of d.orders) lines.push(orderLine(o));
@@ -161,10 +203,6 @@ function detailLines(entry) {
   if (d.slices != null) {
     lines.push(`slices: ${typeof d.slices === "string" ? d.slices : JSON.stringify(d.slices)}`);
   }
-  if (d.messages_tail?.length) {
-    for (const m of d.messages_tail) lines.push(`msg: ${m}`);
-  }
-  if (d.error) lines.push(`error: ${d.error}`);
   if (d.raw && typeof d.raw === "string") lines.push(d.raw);
 
   // Catch-all: every remaining scalar / nested field so nothing is lost
@@ -197,7 +235,18 @@ export default function ActivityLog({ entries, onClear, fmt }) {
   return (
     <div className="panel activity-panel">
       <div className="panel-head">
-        <h2>Activity</h2>
+        <h2>
+          Activity{" "}
+          <HelpTip
+            title="Activity brain"
+            how="Complete audit trail for troubleshooting: every punch, adjust, execute, mode change, engine exit and book delta — with failure REASON, legs, qty, status, order ids and HTTP errors. Persisted on the server so refresh/deploy does not wipe it."
+            steps={[
+              "Filter by text or level (err = failures)",
+              "Expand a card for every detail line",
+              "SIM Failed executes show REASON · … from engine messages",
+            ]}
+          />
+        </h2>
         <div className="actions-row">
           <span className="pill tabular">{entries.length} events</span>
           <button type="button" className="btn" onClick={onClear}>

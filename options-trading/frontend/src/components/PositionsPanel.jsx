@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./TableTools";
+import HelpTip from "./HelpTip";
 
 const ROLL_STEPS = [1, 2, 3, 4, 5];
 
@@ -218,39 +219,53 @@ export default function PositionsPanel({
   return (
     <div className="panel">
       <div className="panel-head">
-        <h2>Positions · Adjustments</h2>
+        <h2>
+          Positions · Adjustments{" "}
+          <HelpTip
+            title="Positions adjustments"
+            how="Trade open broker/SIM positions directly. Buy/Sell use Master % of open qty as absolute side. SqOff exits the row. Roll closes current strike and opens Closer/Farther ATM by Roll Steps. Failures toast + full detail in Activity."
+          />
+        </h2>
         <span className={`mono tabular ${pnlClass(totalPnl)}`}>Σ {fmt(totalPnl)}</span>
       </div>
       <div className="panel-body">
         <div className="master-bar">
-          <span className="pct-label">Master %</span>
+          <HelpTip
+            title="Master %"
+            how="Default quantity slice for Buy / Sell / Roll on every row. 100% = full open qty. Change here once — all row chips inherit it."
+          >
+            <span className="pct-label">Master %</span>
+          </HelpTip>
           {PCT_CHIPS.map((pct) => (
             <button
               key={pct}
               type="button"
               className={`pct-chip ${masterPct === pct ? "active" : ""} ${pct === "100%" ? "danger" : ""}`}
               onClick={() => setMasterPct(pct)}
-              title={`Default qty % for Buy / Sell / Roll = ${pct}`}
             >
               {pct}
             </button>
           ))}
-          <span className="pct-label" style={{ marginLeft: 12 }}>
-            Roll Steps
-          </span>
+          <HelpTip
+            title="Roll Steps"
+            how="How many strike steps to move when rolling Closer ATM or Farther ATM (1–5). Preview shows before you punch."
+          >
+            <span className="pct-label" style={{ marginLeft: 12 }}>
+              Roll Steps
+            </span>
+          </HelpTip>
           {ROLL_STEPS.map((n) => (
             <button
               key={n}
               type="button"
               className={`pct-chip roll ${rollSteps === n ? "active" : ""}`}
               onClick={() => setRollSteps(n)}
-              title={`${n} strike step${n > 1 ? "s" : ""} closer/farther from ATM`}
             >
               {n}
             </button>
           ))}
           <span className="hint-inline">
-            Buy/Sell = absolute side · Roll = Closer / Farther ATM · no confirm · failures toast only
+            Buy/Sell = absolute side · Roll = Closer / Farther ATM · failures → Activity with reason
           </span>
         </div>
 

@@ -22,6 +22,28 @@ export function clearAuthToken() {
   setAuthToken("");
 }
 
+/** Rich API error — keeps status/path/body for Activity troubleshooting. */
+export class ApiError extends Error {
+  constructor(message, { status, path, method, body } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.path = path;
+    this.method = method;
+    this.body = body;
+  }
+
+  toActivityDetails() {
+    return {
+      error: this.message,
+      http_status: this.status,
+      endpoint: this.path,
+      method: this.method,
+      response_body: this.body,
+    };
+  }
+}
+
 async function req(path, options = {}) {
   const headers = {
     "Content-Type": "application/json",
@@ -29,6 +51,7 @@ async function req(path, options = {}) {
   };
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  const method = (options.method || "GET").toUpperCase();
 
   const res = await fetch(`${BASE}${path}`, {
     ...options,
@@ -41,11 +64,24 @@ async function req(path, options = {}) {
       window.dispatchEvent(new CustomEvent("apex-fo-auth-lost"));
     }
     let msg = res.statusText;
+    let body = null;
     try {
-      const body = await res.json();
+      body = await res.json();
       msg = body.detail || body.message || JSON.stringify(body);
-    } catch {}
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    } catch {
+      try {
+        body = await res.text();
+        if (body) msg = String(body).slice(0, 500);
+      } catch {
+        /* keep statusText */
+      }
+    }
+    throw new ApiError(typeof msg === "string" ? msg : JSON.stringify(msg), {
+      status: res.status,
+      path,
+      method,
+      body,
+    });
   }
   if (res.status === 204) return null;
   return res.json();

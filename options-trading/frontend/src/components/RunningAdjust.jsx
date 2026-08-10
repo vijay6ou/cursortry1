@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { PCT_CHIPS } from "./TableTools";
+import HelpTip from "./HelpTip";
 
 const REL_STRIKES = [
   "ATM",
@@ -134,6 +135,10 @@ export default function RunningAdjust({
     <div className="running-adjust">
       <div className="running-adjust-head">
         <strong>Running Adjust</strong>
+        <HelpTip
+          title="Running Adjust"
+          how="Change qty / legs on a live book without rewriting the template. ±% chips add or exit only that slice; Tgt/SL re-baseline to the adjusted fills. Every adjust is logged in Activity with before/after legs."
+        />
         <span className="muted">
           Adjust qty / legs — changes only touch the adjusted amount, and Tgt/SL
           re-baseline to the adjusted book (Save Adjust to confirm)
@@ -141,38 +146,46 @@ export default function RunningAdjust({
       </div>
 
       <div className="actions-row" style={{ alignItems: "center" }}>
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={busy || !canReexec}
-          title="Clones this portfolio and executes the copy — the current book is untouched"
-          onClick={() =>
-            act(
-              () => api.reexecute(selectedId, confirm),
-              isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)",
-              {
-                kind: "execute",
-                details: { ...portfolioCtx(), action: "reexecute", live: !!isLive },
-              }
-            )
-          }
+        <HelpTip
+          title="Re-execute"
+          how="Clones this portfolio into a fresh copy and punches the copy. The current book (fills/PnL) stays untouched — use when you want another entry, not when adjusting this one."
         >
-          Re-execute
-        </button>
-        <button
-          type="button"
-          className="btn"
-          disabled={busy}
-          title="Save Adjust — commit the adjusted quantities into this portfolio so Target/SL work on the new values (auto-runs after every adjust too)"
-          onClick={() =>
-            act(() => api.syncQty(selectedId), "Adjusted qty saved — Tgt/SL on new values", {
-              kind: "adjust",
-              details: { ...portfolioCtx(), action: "sync_qty" },
-            })
-          }
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || !canReexec}
+            onClick={() =>
+              act(
+                () => api.reexecute(selectedId, confirm),
+                isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)",
+                {
+                  kind: "execute",
+                  details: { ...portfolioCtx(), action: "reexecute", live: !!isLive },
+                }
+              )
+            }
+          >
+            Re-execute
+          </button>
+        </HelpTip>
+        <HelpTip
+          title="Save Adjust"
+          how="Commits part-entered/exited quantities into leg lots so Target/SL and value math use the new book. Usually auto-runs after ±% — click if you want to force a re-baseline."
         >
-          Save Adjust
-        </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() =>
+              act(() => api.syncQty(selectedId), "Adjusted qty saved — Tgt/SL on new values", {
+                kind: "adjust",
+                details: { ...portfolioCtx(), action: "sync_qty" },
+              })
+            }
+          >
+            Save Adjust
+          </button>
+        </HelpTip>
         <span className="pct-label">All legs</span>
         {PCT_CHIPS.map((pct) => (
           <button

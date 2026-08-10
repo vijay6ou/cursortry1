@@ -761,14 +761,14 @@ class PortfolioEngine:
             now = self.now()
             # Manual/API Execute always allowed (testing); scheduled runs respect run_on_days
             if not manual and not self._day_allowed(rt.config, now):
-                self._note(rt, "Not scheduled to run today")
+                self._note(rt, "Not scheduled to run today", level="err", kind="fail")
                 rt.status = PortfolioStatus.FAILED
                 self.persist()
                 return rt
 
             if not self._check_gap_conditions(rt):
                 rt.status = PortfolioStatus.FAILED
-                self._note(rt, "Gap / day-open conditions failed")
+                self._note(rt, "Gap / day-open conditions failed", level="err", kind="fail")
                 self.persist()
                 return rt
 
@@ -1190,7 +1190,7 @@ class PortfolioEngine:
             return
         if cfg.end_time and t > cfg.end_time:
             rt.status = PortfolioStatus.FAILED
-            self._note(rt, "End time reached without entry")
+            self._note(rt, "End time reached without entry", level="err", kind="fail")
             return
 
         # Combined Wait & Trade — exclusive gate while armed
@@ -1329,7 +1329,32 @@ class PortfolioEngine:
                     for p in placed:
                         self._exit_leg(rt, p, reason="LegFailRollback")
                     rt.status = PortfolioStatus.FAILED
-                    self._note(rt, "Leg failed — exited placed legs")
+                    self._note(
+                        rt,
+                        "Leg failed — exited placed legs",
+                        level="err",
+                        kind="fail",
+                        extra={
+                            "failure_reason": "Leg failed — exited placed legs",
+                            "rejected_legs": [
+                                {
+                                    "leg_id": l.config.id,
+                                    "status": l.status.value if hasattr(l.status, "value") else str(l.status),
+                                    "notes": list(l.notes or [])[-5:],
+                                    "trading_symbol": l.trading_symbol,
+                                }
+                                for l in rt.legs
+                                if l.status == LegStatus.REJECTED
+                                or (
+                                    l.notes
+                                    and any(
+                                        "fail" in str(n).lower() or "reject" in str(n).lower()
+                                        for n in l.notes
+                                    )
+                                )
+                            ],
+                        },
+                    )
                     return
                 # KeepPlacedLegs — continue
 

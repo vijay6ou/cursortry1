@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api/client";
+import { api, ApiError } from "./api/client";
 import LegsDenseGrid from "./components/LegsDenseGrid";
 import { TagInheritanceSummary } from "./components/StrategyTagEditor";
 import PositionsPanel from "./components/PositionsPanel";
@@ -8,6 +8,7 @@ import ActivityLog from "./components/ActivityLog";
 import NetPnlChart, { inPnlSession, nowIstParts, recordPnlSample } from "./components/NetPnlChart";
 import RunningAdjust from "./components/RunningAdjust";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
+import HelpTip from "./components/HelpTip";
 
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
@@ -159,6 +160,59 @@ function mergeActivity(local, server) {
   }
   out.sort((a, b) => (Number(b.ts_ms) || 0) - (Number(a.ts_ms) || 0));
   return out.slice(0, ACTIVITY_CAP);
+}
+
+/** Detect soft failures that still return HTTP 200 (SIM execute → Failed, rejected legs). */
+function analyzeResult(res) {
+  if (res == null || typeof res !== "object") {
+    return { failed: false, reason: null, rejected: [], messages: [] };
+  }
+  const status = res.status;
+  const legs = Array.isArray(res.legs) ? res.legs : [];
+  const rejected = legs.filter((l) => {
+    const s = String(l.status || "").toLowerCase();
+    return s === "rejected" || s === "failed";
+  });
+  const messages = Array.isArray(res.messages) ? res.messages.filter(Boolean) : [];
+  const softFailed = status === "Failed" || res.ok === false;
+  const partialReject =
+    rejected.length > 0 && status !== "Failed" && res.ok !== false;
+  // Prefer latest engine message, then rejected-leg notes, then explicit fields
+  let reason = messages.length ? messages[messages.length - 1] : null;
+  if (!reason && rejected.length) {
+    const n = rejected[0]?.notes;
+    reason = Array.isArray(n) && n.length ? n[n.length - 1] : rejected[0]?.message || null;
+  }
+  if (!reason) reason = res.message || res.detail || null;
+  if ((softFailed || partialReject) && !reason) {
+    reason =
+      rejected.length > 0
+        ? `${rejected.length} leg(s) rejected`
+        : status
+          ? `Portfolio status ${status}`
+          : "Operation failed";
+  }
+  return {
+    failed: softFailed,
+    softFailed,
+    partialReject,
+    reason,
+    rejected,
+    messages,
+    status,
+  };
+}
+
+function errorToDetails(e) {
+  if (e instanceof ApiError) return e.toActivityDetails();
+  if (e && typeof e === "object") {
+    return {
+      error: String(e.message || e),
+      name: e.name,
+      stack: typeof e.stack === "string" ? e.stack.split("\n").slice(0, 4) : undefined,
+    };
+  }
+  return { error: String(e) };
 }
 
 function loadDraftConfig() {
@@ -390,11 +444,21 @@ function pnlClass(n) {
   return "";
 }
 
-function Field({ label, children, className = "" }) {
+function Field({ label, children, className = "", hint, helpTitle, helpHow, helpSteps }) {
   return (
     <div className={`field ${className}`}>
-      <label>{label}</label>
+      <label className="help-label">
+        <span>{label}</span>
+        {(helpHow || helpSteps || hint) && (
+          <HelpTip
+            title={helpTitle || label}
+            how={helpHow || hint}
+            steps={helpSteps}
+          />
+        )}
+      </label>
       {children}
+      {hint && !helpHow && !helpSteps && <div className="field-hint">{hint}</div>}
     </div>
   );
 }
@@ -499,11 +563,28 @@ export default function App({ onLock }) {
   const pushFailToast = (text, details = {}) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const msgText = String(text || "Order failed");
-    setFailToasts((t) => [...t.slice(-7), { id, text: msgText }]);
-    logEvent("err", msgText, details, "fail");
+    const reason =
+      details?.failure_reason ||
+      details?.error ||
+      details?.summary ||
+      (Array.isArray(details?.messages) ? details.messages.slice(-1)[0] : null);
+    setFailToasts((t) => [
+      ...t.slice(-7),
+      { id, text: msgText, reason: reason && String(reason) !== msgText ? String(reason) : null },
+    ]);
+    logEvent(
+      "err",
+      msgText,
+      {
+        ...sanitizeDetails(details || {}),
+        failure_reason: reason || details?.error || msgText,
+        phase: details?.phase || "error",
+      },
+      "fail"
+    );
     setTimeout(() => {
       setFailToasts((t) => t.filter((x) => x.id !== id));
-    }, 5200);
+    }, 6200);
   };
 
   const softBooks = useCallback(() => {
@@ -928,21 +1009,55 @@ export default function App({ onLock }) {
     return Promise.resolve()
       .then(() => fn())
       .then((res) => {
+        const extracted = extractActionDetails(res);
+        const analysis = analyzeResult(res);
+        const payload = {
+          ...base,
+          ...extracted,
+          messages: analysis.messages.length ? analysis.messages : extracted.messages_tail,
+          messages_tail: analysis.messages.length
+            ? analysis.messages.slice(-8)
+            : extracted.messages_tail,
+          rejected_legs: analysis.rejected.map(legDetailFromRuntime),
+          failure_reason: analysis.reason,
+          result_status: analysis.status || extracted.status,
+          net_pnl: totalPnl,
+        };
+
+        // Soft fails (SIM schedule/gap/leg reject) return HTTP 200 + status Failed
+        if (analysis.failed || analysis.softFailed) {
+          const failText = analysis.reason
+            ? `${okMsg || "Action"} failed · ${analysis.reason}`
+            : `${okMsg || "Action"} failed`;
+          pushFailToast(failText, {
+            ...payload,
+            phase: "soft_fail",
+            summary: analysis.reason,
+            error: analysis.reason,
+          });
+          softBooks();
+          refresh();
+          return res;
+        }
+
+        if (analysis.partialReject) {
+          logEvent(
+            "err",
+            `Partial reject · ${analysis.reason || `${analysis.rejected.length} leg(s)`}`,
+            {
+              ...payload,
+              phase: "partial_reject",
+              summary: analysis.reason,
+              error: analysis.reason,
+            },
+            "fail"
+          );
+        }
+
         if (okMsg) {
           setMsg(okMsg);
           setErr(null);
-          const extracted = extractActionDetails(res);
-          logEvent(
-            "ok",
-            okMsg,
-            {
-              ...base,
-              ...extracted,
-              phase: "done",
-              net_pnl: totalPnl,
-            },
-            kind
-          );
+          logEvent("ok", okMsg, { ...payload, phase: "done" }, kind);
           setTimeout(() => {
             setMsg((m) => (m === okMsg ? null : m));
           }, 2200);
@@ -952,10 +1067,12 @@ export default function App({ onLock }) {
         return res;
       })
       .catch((e) => {
+        const errBits = errorToDetails(e);
         pushFailToast(e.message || String(e), {
           ...base,
-          error: String(e.message || e),
+          ...errBits,
           phase: "error",
+          failure_reason: errBits.error,
         });
       })
       .finally(() => {
@@ -1172,7 +1289,18 @@ export default function App({ onLock }) {
       .catch((e) => {
         pushFailToast(
           `${action.toUpperCase()} failed · ${p.trading_symbol}: ${e.message || e}`,
-          { action, trading_symbol: p.trading_symbol, value, error: String(e.message || e) }
+          {
+            action,
+            trading_symbol: p.trading_symbol,
+            value,
+            ...errorToDetails(e),
+            side: p.transaction,
+            option_type: p.option_type,
+            strike: p.strike,
+            open_qty: p.qty,
+            portfolio_id: p.portfolio_id,
+            failure_reason: String(e.message || e),
+          }
         );
         softBooks();
         throw e;
@@ -1184,8 +1312,9 @@ export default function App({ onLock }) {
       <div className="fail-toast-stack" aria-live="polite">
         {failToasts.map((t) => (
           <div key={t.id} className="fail-toast">
-            <strong>Order failed</strong>
+            <strong>Failed</strong>
             <span>{t.text}</span>
+            {t.reason && <span className="fail-toast-reason mono">{t.reason}</span>}
             <button
               type="button"
               className="fail-toast-x"
@@ -1249,74 +1378,99 @@ export default function App({ onLock }) {
                 : "—"}
             </strong>
           </span>
-          <button
-            className="btn"
-            type="button"
+          <HelpTip
             title="Lock dashboard"
-            onClick={() => onLock?.()}
+            how="Locks the screen behind the PIN gate. Session stays logged in with the broker — only the UI is locked."
           >
-            Lock
-          </button>
-          <button
-            className="btn btn-warn"
-            onClick={() =>
-              act(
-                async () => {
-                  await api.setMode("LIVE", LIVE_PHRASE);
-                  const login = await api.brokerLogin();
-                  const ex = await api.expiries(config.symbol || "NIFTY");
-                  setExpiries(ex);
-                  if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
-                  const p = await api.brokerPing(true);
-                  setConn(p);
-                  await refresh();
-                  return login;
-                },
-                "LIVE login + feed armed",
-                { kind: "mode", details: { mode: "LIVE", action: "login" } }
-              )
-            }
+            <button className="btn" type="button" onClick={() => onLock?.()}>
+              Lock
+            </button>
+          </HelpTip>
+          <HelpTip
+            title="Go LIVE + Login"
+            how="Switches TRADING_MODE to LIVE, logs into Jainam interactive + market data, and arms the live feed. Real money orders after this."
+            steps={[
+              "Requires JAINAM_* keys in .env",
+              "Feed pill must become LIVE before punching",
+              "Every order is recorded in Activity with full detail",
+            ]}
           >
-            Go LIVE + Login
-          </button>
-          <button
-            className="btn"
-            onClick={() =>
-              act(() => api.setMode("SIM"), "Back to Simulator", {
-                kind: "mode",
-                details: { mode: "SIM" },
-              })
-            }
+            <button
+              className="btn btn-warn"
+              onClick={() =>
+                act(
+                  async () => {
+                    await api.setMode("LIVE", LIVE_PHRASE);
+                    const login = await api.brokerLogin();
+                    const ex = await api.expiries(config.symbol || "NIFTY");
+                    setExpiries(ex);
+                    if (ex?.length) setConfig((c) => ({ ...c, expiry: ex[0] }));
+                    const p = await api.brokerPing(true);
+                    setConn(p);
+                    await refresh();
+                    return login;
+                  },
+                  "LIVE login + feed armed",
+                  { kind: "mode", details: { mode: "LIVE", action: "login" } }
+                )
+              }
+            >
+              Go LIVE + Login
+            </button>
+          </HelpTip>
+          <HelpTip
+            title="Use Simulator"
+            how="Paper-trading mode. Portfolios, chain punches and adjusts fill against the SIM book — no broker orders. Failures (schedule, gap, leg reject) still land in Activity with the reason."
           >
-            Use Simulator
-          </button>
-          <button
-            className="btn"
-            onClick={() =>
-              act(
-                async () => {
-                  const r = await api.sim({ paused: !simPaused });
-                  setSimPaused(r.paused);
-                  return r;
-                },
-                simPaused ? "Feed resumed" : "Feed paused",
-                { kind: "feed", details: { paused: !simPaused } }
-              )
-            }
+            <button
+              className="btn"
+              onClick={() =>
+                act(() => api.setMode("SIM"), "Back to Simulator", {
+                  kind: "mode",
+                  details: { mode: "SIM" },
+                })
+              }
+            >
+              Use Simulator
+            </button>
+          </HelpTip>
+          <HelpTip
+            title="Pause / Resume feed"
+            how="Pauses the SIM price feed so spots freeze. Useful when building a portfolio without ticks moving. Does not cancel open orders."
           >
-            {simPaused ? "Resume Feed" : "Pause Feed"}
-          </button>
-          <button
-            className="btn btn-danger"
-            onClick={() =>
-              act(() => api.userSqOff("SIMULATOR"), "User square-off done", {
-                kind: "sqoff",
-                details: { user_id: "SIMULATOR" },
-              })
-            }
+            <button
+              className="btn"
+              onClick={() =>
+                act(
+                  async () => {
+                    const r = await api.sim({ paused: !simPaused });
+                    setSimPaused(r.paused);
+                    return r;
+                  },
+                  simPaused ? "Feed resumed" : "Feed paused",
+                  { kind: "feed", details: { paused: !simPaused } }
+                )
+              }
+            >
+              {simPaused ? "Resume Feed" : "Pause Feed"}
+            </button>
+          </HelpTip>
+          <HelpTip
+            title="User SqOff"
+            how="Emergency square-off for the SIMULATOR user — exits every open SIM portfolio book. Use when you want a clean slate."
           >
-            User SqOff
-          </button>
+            <button
+              className="btn btn-danger"
+              onClick={() =>
+                act(() => api.userSqOff("SIMULATOR"), "User square-off done", {
+                  kind: "sqoff",
+                  details: { user_id: "SIMULATOR" },
+                })
+              }
+            >
+              User SqOff
+            </button>
+          </HelpTip>
         </div>
       </header>
 
@@ -2086,15 +2240,29 @@ export default function App({ onLock }) {
                       </div>
                     )}
                     <div className="actions-row">
-                      <button
-                        className="btn btn-primary"
-                        disabled={busy || (broker?.is_live && connState !== "LIVE")}
-                        onClick={() =>
-                          executePortfolio(selectedId, selected?.config?.name || selectedId)
+                      <HelpTip
+                        title={broker?.is_live ? "Execute LIVE" : "Execute (Simulator)"}
+                        how={
+                          broker?.is_live
+                            ? "Sends real multi-leg orders to Jainam. Feed must be LIVE. Every fill/reject reason is stored in Activity."
+                            : "Runs the portfolio against the SIM book. If status becomes Failed (schedule, gap, leg reject), Activity records the exact reason — open the Activity tab."
                         }
+                        steps={[
+                          "Save the portfolio first",
+                          "SIM: respects Start/End/SqOff times and gap filters",
+                          "Failures show a toast + REASON line in Activity",
+                        ]}
                       >
-                        {broker?.is_live ? "Execute LIVE" : "Execute"}
-                      </button>
+                        <button
+                          className="btn btn-primary"
+                          disabled={busy || (broker?.is_live && connState !== "LIVE")}
+                          onClick={() =>
+                            executePortfolio(selectedId, selected?.config?.name || selectedId)
+                          }
+                        >
+                          {broker?.is_live ? "Execute LIVE" : "Execute"}
+                        </button>
+                      </HelpTip>
                       {broker?.is_live && connState !== "LIVE" && (
                         <span className="msg error" style={{ margin: 0, padding: "6px 10px" }}>
                           Feed not LIVE — {connDetail || "login / ping first"}

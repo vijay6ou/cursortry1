@@ -857,9 +857,15 @@ th.sorted {
   grid-column: 1;
   word-break: break-word;
 }
+.fail-toast-reason {
+  grid-column: 1;
+  opacity: 0.88;
+  font-size: 0.76rem;
+  color: #ffc4bf;
+}
 .fail-toast-x {
   grid-column: 2;
-  grid-row: 1 / span 2;
+  grid-row: 1 / span 3;
   align-self: start;
   border: none;
   background: transparent;
@@ -977,18 +983,169 @@ th.sorted {
   margin-bottom: 6px;
   font-size: 0.88rem;
 }
+.pnl-chart-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pnl-chart-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 8px;
+}
+.pnl-range-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.45);
+}
+.pnl-range-label {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 4px 0 2px;
+}
+.pnl-range-chip {
+  min-width: 2.4rem;
+}
+.pnl-chart-stage {
+  position: relative;
+}
 .pnl-chart {
   width: 100%;
   height: auto;
-  max-height: 260px;
+  max-height: 320px;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.55), rgba(245, 247, 250, 0.35));
   border: 1px solid var(--line);
   border-radius: 10px;
+  cursor: crosshair;
 }
 .pnl-chart-label {
   fill: var(--muted);
   font-size: 11px;
   font-family: var(--mono);
+}
+.pnl-hover-readout {
+  position: absolute;
+  min-width: 148px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(22, 28, 36, 0.88);
+  color: #f4f6f8;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+  font-size: 0.74rem;
+  line-height: 1.35;
+  pointer-events: none;
+  z-index: 3;
+  transform: translateY(-4px);
+}
+.pnl-hover-x {
+  color: rgba(220, 228, 236, 0.9);
+  margin-bottom: 2px;
+}
+.pnl-hover-y {
+  font-weight: 700;
+}
+.pnl-hover-dd {
+  margin-top: 2px;
+  opacity: 0.9;
+}
+.pnl-stats {
+  font-size: 0.78rem;
+}
+
+/* —— Dimmed how-to hover help —— */
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+.help-tip-anchor {
+  display: inline-flex;
+  align-items: center;
+}
+.help-tip-q {
+  width: 16px;
+  height: 16px;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid rgba(90, 105, 120, 0.45);
+  background: rgba(255, 255, 255, 0.55);
+  color: #5a6b80;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1;
+  cursor: help;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.help-tip-q:hover,
+.help-tip.is-open .help-tip-q {
+  background: rgba(40, 55, 70, 0.12);
+  border-color: rgba(40, 55, 70, 0.4);
+}
+.help-tip-pop {
+  position: absolute;
+  z-index: 1400;
+  left: 0;
+  top: calc(100% + 8px);
+  width: min(280px, 72vw);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(24, 30, 38, 0.92);
+  color: rgba(236, 240, 244, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+  font-size: 0.76rem;
+  line-height: 1.4;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+.help-tip.place-above .help-tip-pop {
+  top: auto;
+  bottom: calc(100% + 8px);
+}
+.help-tip-title {
+  display: block;
+  font-size: 0.72rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: rgba(180, 198, 214, 0.95);
+  margin-bottom: 4px;
+}
+.help-tip-body {
+  display: block;
+  color: rgba(236, 240, 244, 0.9);
+}
+.help-tip-steps {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: rgba(220, 228, 236, 0.88);
+}
+.help-tip-steps li {
+  margin: 2px 0;
+}
+.help-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.field-hint {
+  margin-top: 4px;
+  font-size: 0.72rem;
+  color: var(--muted);
 }
 
 .side {
@@ -1570,20 +1727,6 @@ th.sorted {
   margin-bottom: 10px;
 }
 
-.pnl-chart-tools {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 4px 0 6px;
-}
-
-.pnl-stats {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
 
 .filter-bar,
 .bulk-bar {
