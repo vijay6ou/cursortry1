@@ -126,7 +126,22 @@ def activate_live_after_login() -> dict:
             live_instruments.load(force=True)
     except Exception as exc:
         logger.warning("Instrument master load: %s", exc)
+    # Drop stale errors from previous session before first poll
+    live_market.last_error = None
+    jainam_client.last_error = None
     feed_status = live_market.activate()
+    # One quick retry if the brand-new market token races on first quote
+    if feed_status.get("last_error") and is_auth_session_error(feed_status.get("last_error")):
+        import time as _time
+
+        _time.sleep(0.6)
+        try:
+            live_market._poll_once()
+            live_market.last_error = None
+            feed_status = live_market.status()
+        except Exception as exc:
+            live_market.last_error = str(exc)
+            feed_status = live_market.status()
     runtime._started = True
     return feed_status
 
@@ -205,7 +220,19 @@ def _derive_connection_health(jstatus: dict, feed: dict) -> dict:
     auth_dead = bool(last_err and is_auth_session_error(last_err))
     transient = bool(last_err and is_transient_network_error(last_err))
 
-    # Only kill session flags on real auth failures — never on TLS/handshake timeouts
+    # Stale feed "Invalid Token" after a successful re-login must not kill a live session.
+    if auth_dead and interactive and market:
+        return {
+            "state": "DEGRADED",
+            "detail": f"Recovering from prior token error ({last_err}) — session still logged in",
+            "interactive_ok": True,
+            "market_ok": True,
+            "feed_ok": bool(feed_running and age is not None and age <= 20),
+            "last_tick_age_sec": age,
+            "ping_ms": None,
+        }
+
+    # Only kill session flags on auth failures while flags already say logged-out / inconsistent
     if auth_dead:
         jainam_client.interactive_logged_in = False
         jainam_client.market_logged_in = False
