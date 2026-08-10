@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from app.brokers import simulator as sim_mod
-from app.brokers.jainam_xts import jainam_broker, jainam_client
+from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 from app.core.settings import get_settings, reload_settings
 from app.market import feed as sim_feed_mod
 from app.market.live_feed import live_market
@@ -45,8 +45,6 @@ class Runtime:
             logged_in = False
             if do_login:
                 try:
-                    from app.brokers.jainam_xts import JainamAPIError, jainam_client
-
                     # Pause feed so polls cannot race a token rotation
                     try:
                         live_market.stop()
@@ -73,7 +71,8 @@ class Runtime:
                     self._started = True
                     return
             else:
-                logged_in = (
+                # Mode switch without re-login — keep existing Jainam session if present
+                logged_in = bool(
                     jainam_client.interactive_logged_in and jainam_client.market_logged_in
                 )
 

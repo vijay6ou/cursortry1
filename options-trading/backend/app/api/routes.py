@@ -136,6 +136,9 @@ def broker_balance():
         return {"mode": "LIVE", "balance": jainam_client.get_balance()}
     except JainamAPIError as e:
         raise HTTPException(400, str(e))
+    except Exception as e:
+        # Network / TLS timeouts must not surface as opaque 500s in the UI
+        raise HTTPException(503, f"Broker balance unavailable: {e}")
 
 
 @router.post("/broker/refresh-master")
