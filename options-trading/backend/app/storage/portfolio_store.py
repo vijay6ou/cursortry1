@@ -32,6 +32,44 @@ def portfolios_path() -> Path:
     return data_dir() / "portfolios.json"
 
 
+def tags_path() -> Path:
+    return data_dir() / "strategy_tags.json"
+
+
+def load_tags() -> list[dict[str, Any]]:
+    path = tags_path()
+    if not path.exists():
+        return []
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return list(raw.get("tags") or [])
+        if isinstance(raw, list):
+            return raw
+    except Exception as exc:
+        logger.error("Failed to load strategy tags from %s: %s", path, exc)
+    return []
+
+
+def save_tags(tags: list[dict[str, Any]]) -> None:
+    path = tags_path()
+    tmp = path.with_suffix(".tmp")
+    payload = {"version": 1, "tags": tags}
+    with _lock:
+        try:
+            with tmp.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, default=str)
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("Failed to persist strategy tags: %s", exc)
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
+
+
 def load_snapshots() -> list[dict[str, Any]]:
     path = portfolios_path()
     if not path.exists():

@@ -204,8 +204,30 @@ class PortfolioEngine:
         except Exception as exc:
             logger.exception("Portfolio persist failed: %s", exc)
 
+    def persist_tags(self) -> None:
+        """Write all strategy tags to disk (custom tags survive restart)."""
+        try:
+            from app.storage.portfolio_store import save_tags
+
+            with self._lock:
+                tags = [t.model_dump(mode="json") for t in self.strategies.values()]
+            save_tags(tags)
+        except Exception as exc:
+            logger.exception("Strategy tag persist failed: %s", exc)
+
     def load_persisted(self) -> int:
-        """Rehydrate portfolios from disk (as DISABLED — safe after restart)."""
+        """Rehydrate portfolios + strategy tags from disk (as DISABLED — safe after restart)."""
+        try:
+            from app.storage.portfolio_store import load_tags
+
+            for raw in load_tags():
+                try:
+                    tag = StrategyTag.model_validate(raw)
+                    self.strategies[tag.name] = tag
+                except Exception as exc:
+                    logger.warning("Skip bad strategy tag snapshot: %s", exc)
+        except Exception as exc:
+            logger.exception("Strategy tag load failed: %s", exc)
         try:
             from app.models.schemas import PortfolioConfig
             from app.storage.portfolio_store import load_snapshots, portfolios_path
@@ -748,19 +770,23 @@ class PortfolioEngine:
             return rt
 
     def reexecute(self, pid: str) -> PortfolioRuntime:
-        """Reset completed/squared-off book to DISABLED then execute again."""
+        """Clone the portfolio and execute the clone — never disturbs the source book.
+
+        The running/completed original keeps its legs, fills, and PnL. A fresh
+        copy named <name>_RE<n> is created and punched immediately.
+        """
+        import re as _re
+
         with self._lock:
             rt = self._require(pid)
-            if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
-                # Already running — punch remaining pending legs
-                return self.execute(pid, manual=True)
-            if rt.status in (
-                PortfolioStatus.SQUARED_OFF,
-                PortfolioStatus.COMPLETED,
-                PortfolioStatus.FAILED,
-            ):
-                self.reset_portfolio(pid)
-        return self.execute(pid, manual=True)
+            base = _re.sub(r"(?: \(clone\))?(_RE\d+)?$", "", rt.config.name or "Portfolio")
+            existing = {p.config.name for p in self.portfolios.values()}
+            n = 1
+            while f"{base}_RE{n}" in existing:
+                n += 1
+            new_name = f"{base}_RE{n}"
+        new_rt = self.clone_portfolio(pid, name=new_name, apply_group_defaults=False)
+        return self.execute(new_rt.config.id, manual=True)
 
     def add_leg_running(self, pid: str, leg_cfg: "LegConfig", *, enter: bool = True) -> PortfolioRuntime:
         """Append a leg to a live portfolio and optionally enter it now."""

@@ -78,6 +78,8 @@ export const api = {
   tags: () => req("/api/strategies/tags"),
   saveTag: (tag) =>
     req("/api/strategies/tags", { method: "POST", body: JSON.stringify(tag) }),
+  deleteTag: (tag) =>
+    req(`/api/strategies/tags/${encodeURIComponent(tag)}`, { method: "DELETE" }),
   strategySqOff: (tag) =>
     req(`/api/strategies/${encodeURIComponent(tag)}/squareoff`, {
       method: "POST",

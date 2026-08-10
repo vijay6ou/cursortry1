@@ -418,7 +418,24 @@ def list_strategy_tags():
 @router.post("/strategies/tags")
 def upsert_strategy_tag(tag: StrategyTag):
     engine.strategies[tag.name] = tag
+    engine.persist_tags()
     return tag
+
+
+@router.delete("/strategies/tags/{tag}")
+def delete_strategy_tag(tag: str):
+    if tag in ("DEFAULT",):
+        raise HTTPException(400, "Cannot delete the DEFAULT tag")
+    in_use = [
+        p.config.name for p in engine.list_portfolios() if p.config.strategy_tag == tag
+    ]
+    if in_use:
+        raise HTTPException(400, f"Tag in use by: {', '.join(in_use[:5])}")
+    if tag not in engine.strategies:
+        raise HTTPException(404, "Tag not found")
+    del engine.strategies[tag]
+    engine.persist_tags()
+    return ApiResponse(message=f"Deleted tag {tag}")
 
 
 @router.post("/strategies/{tag}/squareoff")

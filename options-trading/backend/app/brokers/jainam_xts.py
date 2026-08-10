@@ -1215,27 +1215,37 @@ class JainamBroker:
                         exchange_instrument_id=iid,
                     )
                 )
-            # Enrich LTP from live feed when broker omits it; recompute only if no broker PnL
+            # Tick-by-tick enrich: watch every position instrument on the ~700ms
+            # live feed, prefer feed LTP over the broker snapshot (dealerpositions
+            # LTP is often stale or 0), and recompute unrealized MTM live.
             if out:
                 try:
                     from app.market.live_feed import live_market
 
+                    watch = [
+                        {
+                            "exchangeSegment": SEGMENT_CODE.get(p.exchange, 2),
+                            "exchangeInstrumentID": p.exchange_instrument_id,
+                            "tradingSymbol": p.trading_symbol,
+                        }
+                        for p in out
+                        if p.exchange_instrument_id
+                    ]
+                    if watch:
+                        live_market.watch_instruments(watch)
                     for p in out:
-                        if not p.ltp:
+                        q = None
+                        if p.exchange_instrument_id:
+                            q = live_market.quote_by_id(p.exchange_instrument_id)
+                        if (not q or not q.ltp) and not p.ltp:
                             q = live_market.quote(p.trading_symbol)
-                            if q and q.ltp:
-                                p.ltp = q.ltp
-                        if (
-                            abs(p.pnl) < 1e-9
-                            and abs(p.unrealized_pnl) < 1e-9
-                            and abs(p.realized_pnl) < 1e-9
-                            and p.ltp
-                            and p.avg_price
-                            and p.qty
-                        ):
+                        if q and q.ltp:
+                            p.ltp = q.ltp
+                        if p.qty and p.avg_price and p.ltp:
                             mult = 1 if p.transaction == TransactionType.BUY else -1
-                            p.pnl = (p.ltp - p.avg_price) * p.qty * mult
-                            p.unrealized_pnl = p.pnl
+                            live_unreal = (p.ltp - p.avg_price) * p.qty * mult
+                            p.unrealized_pnl = live_unreal
+                            p.pnl = live_unreal + (p.realized_pnl or 0.0)
                 except Exception:
                     pass
             self._pos_cache = out

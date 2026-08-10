@@ -99,11 +99,11 @@ export default function RunningAdjust({
           type="button"
           className="btn btn-primary"
           disabled={busy || !canReexec}
-          title="Reset completed book and punch again, or finish pending legs if already running"
+          title="Clones this portfolio and executes the copy — the current book is untouched"
           onClick={() =>
             act(
               () => api.reexecute(selectedId, confirm),
-              isLive ? "LIVE re-execute" : "Re-executed"
+              isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)"
             )
           }
         >

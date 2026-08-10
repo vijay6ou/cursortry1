@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./TableTools";
 
 const ROLL_STEPS = [1, 2, 3, 4, 5];
@@ -99,12 +99,71 @@ export default function PositionsPanel({
   const [rollSteps, setRollSteps] = useState(1);
   const [preview, setPreview] = useState(null);
   const [pending, setPending] = useState(() => new Set());
+  const [sideF, setSideF] = useState("ALL");
+  const [typeF, setTypeF] = useState("ALL");
+  const [symF, setSymF] = useState("ALL");
+  const [checked, setChecked] = useState(() => new Set());
 
   const tq = useTableQuery(positions, {
     searchKeys: ["trading_symbol", "symbol", "transaction", "option_type", "account_id"],
     defaultSort: "trading_symbol",
     defaultDir: "asc",
   });
+
+  const rowKeyOf = (p) =>
+    p.exchange_instrument_id
+      ? `${p.exchange}:${p.exchange_instrument_id}:${p.product}`
+      : p.id || p.trading_symbol;
+
+  const symbols = useMemo(
+    () =>
+      [...new Set(positions.map((p) => String(p.trading_symbol || "").split(/\s+/)[0]))]
+        .filter(Boolean)
+        .sort(),
+    [positions]
+  );
+
+  const rows = useMemo(
+    () =>
+      tq.rows.filter(
+        (p) =>
+          (sideF === "ALL" || p.transaction === sideF) &&
+          (typeF === "ALL" || p.option_type === typeF) &&
+          (symF === "ALL" ||
+            String(p.trading_symbol || "").split(/\s+/)[0] === symF)
+      ),
+    [tq.rows, sideF, typeF, symF]
+  );
+
+  // Drop stale checked keys when positions change
+  useEffect(() => {
+    setChecked((prev) => {
+      const alive = new Set(positions.map(rowKeyOf));
+      const next = new Set([...prev].filter((k) => alive.has(k)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [positions]);
+
+  const toggleCheck = (key) =>
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  const visibleKeys = rows.map(rowKeyOf);
+  const allVisibleChecked =
+    visibleKeys.length > 0 && visibleKeys.every((k) => checked.has(k));
+  const toggleAll = () =>
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (allVisibleChecked) visibleKeys.forEach((k) => next.delete(k));
+      else visibleKeys.forEach((k) => next.add(k));
+      return next;
+    });
+
+  const selectedRows = rows.filter((p) => checked.has(rowKeyOf(p)));
 
   useEffect(() => {
     setPosDraft((d) => {
@@ -209,17 +268,108 @@ export default function PositionsPanel({
           </div>
         )}
 
+        <div className="filter-bar">
+          <span className="pct-label">Side</span>
+          {["ALL", "BUY", "SELL"].map((s) => (
+            <button
+              key={`sf-${s}`}
+              type="button"
+              className={`pct-chip ${sideF === s ? "active" : ""}`}
+              onClick={() => setSideF(s)}
+            >
+              {s}
+            </button>
+          ))}
+          <span className="pct-label">Type</span>
+          {["ALL", "CE", "PE"].map((t) => (
+            <button
+              key={`tf-${t}`}
+              type="button"
+              className={`pct-chip ${typeF === t ? "active" : ""}`}
+              onClick={() => setTypeF(t)}
+            >
+              {t}
+            </button>
+          ))}
+          <span className="pct-label">Symbol</span>
+          {["ALL", ...symbols].map((s) => (
+            <button
+              key={`yf-${s}`}
+              type="button"
+              className={`pct-chip ${symF === s ? "active" : ""}`}
+              onClick={() => setSymF(s)}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+
+        {selectedRows.length > 0 && (
+          <div className="bulk-bar">
+            <strong>{selectedRows.length} selected</strong>
+            <span className="pct-label">Buy</span>
+            {PCT_CHIPS.map((pct) => (
+              <button
+                key={`bb-${pct}`}
+                type="button"
+                className="pct-chip add"
+                onClick={() => selectedRows.forEach((p) => fire(p, "buy", pct))}
+              >
+                {pct}
+              </button>
+            ))}
+            <span className="pct-label">Sell</span>
+            {PCT_CHIPS.map((pct) => (
+              <button
+                key={`bs-${pct}`}
+                type="button"
+                className="pct-chip danger"
+                onClick={() => selectedRows.forEach((p) => fire(p, "sell", pct))}
+              >
+                {pct}
+              </button>
+            ))}
+            <span className="pct-label">Exit</span>
+            {PCT_CHIPS.map((pct) => (
+              <button
+                key={`be-${pct}`}
+                type="button"
+                className="pct-chip danger"
+                title="Exit % of open qty (reduces the position)"
+                onClick={() => selectedRows.forEach((p) => fire(p, "part_exit", pct))}
+              >
+                {pct}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setChecked(new Set())}
+            >
+              Clear
+            </button>
+          </div>
+        )}
+
         <TableToolbar
           q={tq.q}
           setQ={tq.setQ}
           placeholder="Filter symbol / side / account…"
-          shown={tq.rows.length}
+          shown={rows.length}
           total={tq.total}
         />
         <div className="table-wrap">
           <table className="dense-table">
             <thead>
               <tr>
+                <th style={{ width: 30 }}>
+                  <input
+                    type="checkbox"
+                    checked={allVisibleChecked}
+                    onChange={toggleAll}
+                    title="Select all visible"
+                  />
+                </th>
                 <SortTh
                   label="Trading Symbol"
                   colKey="trading_symbol"
@@ -267,12 +417,10 @@ export default function PositionsPanel({
               </tr>
             </thead>
             <tbody>
-              {tq.rows.map((p) => {
+              {rows.map((p) => {
                 const absQty = Math.abs(Number(p.qty ?? p.net_qty ?? 0));
                 const draft = posDraft[p.trading_symbol]?.value || masterPct;
-                const rowKey = p.exchange_instrument_id
-                  ? `${p.exchange}:${p.exchange_instrument_id}:${p.product}`
-                  : p.id || p.trading_symbol;
+                const rowKey = rowKeyOf(p);
                 const can = absQty >= 1;
                 const closer = previewRoll(p, {
                   mode: "closer_atm",
@@ -287,7 +435,14 @@ export default function PositionsPanel({
                   underlyings,
                 });
                 return (
-                  <tr key={rowKey}>
+                  <tr key={rowKey} className={checked.has(rowKey) ? "row-checked" : ""}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={checked.has(rowKey)}
+                        onChange={() => toggleCheck(rowKey)}
+                      />
+                    </td>
                     <td className="mono">{p.trading_symbol}</td>
                     <td>
                       <span className={`side ${p.transaction}`}>{p.transaction}</span>{" "}
@@ -415,12 +570,12 @@ export default function PositionsPanel({
               })}
               {tq.total === 0 && (
                 <tr>
-                  <td colSpan={8}>No open positions.</td>
+                  <td colSpan={9}>No open positions.</td>
                 </tr>
               )}
-              {tq.total > 0 && tq.rows.length === 0 && (
+              {tq.total > 0 && rows.length === 0 && (
                 <tr>
-                  <td colSpan={8}>No rows match filter.</td>
+                  <td colSpan={9}>No rows match filter.</td>
                 </tr>
               )}
             </tbody>

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { SortTh, TableToolbar, useTableQuery } from "./TableTools";
 import StrategyTagEditor, { STRATEGY_DEFAULTS_TEMPLATE } from "./StrategyTagEditor";
+import RunningAdjust from "./RunningAdjust";
 
 const PAGE_SIZE = 25;
 
@@ -20,6 +21,7 @@ export function PortfoliosPanel({
   const [cloneFor, setCloneFor] = useState(null); // portfolio id
   const [cloneSymbol, setCloneSymbol] = useState("NIFTY");
   const [cloneName, setCloneName] = useState("");
+  const [adjustFor, setAdjustFor] = useState(null); // portfolio id — inline adjust row
 
   const flat = useMemo(
     () =>
@@ -123,7 +125,8 @@ export function PortfoliosPanel({
             </thead>
             <tbody>
               {tq.rows.map((p) => (
-                <tr key={p._id}>
+                <React.Fragment key={p._id}>
+                <tr>
                   <td>
                     <button className="btn btn-ghost" onClick={() => loadPortfolio(p)}>
                       {p._name}
@@ -163,22 +166,24 @@ export function PortfoliosPanel({
                       </button>
                       <button
                         className="btn"
-                        title="Re-execute (reset completed book or finish pending)"
+                        title="Re-execute: clones this portfolio and punches the copy — current book untouched"
                         onClick={() =>
                           act(
                             () => api.reexecute(p._id, isLive ? livePhrase : undefined),
-                            `Re-exec · ${p._name}`
+                            `Re-exec (fresh copy) · ${p._name}`
                           )
                         }
                       >
                         Re↗
                       </button>
                       <button
-                        className="btn"
-                        title="Open in builder for Running Adjust"
-                        onClick={() => loadPortfolio(p)}
+                        className={`btn ${adjustFor === p._id ? "btn-primary" : ""}`}
+                        title="Adjust here — legs, add/exit qty, add/delete legs"
+                        onClick={() =>
+                          setAdjustFor((cur) => (cur === p._id ? null : p._id))
+                        }
                       >
-                        Adj
+                        {adjustFor === p._id ? "Close" : "Adjust"}
                       </button>
                       <button
                         className="btn"
@@ -202,6 +207,24 @@ export function PortfoliosPanel({
                     </div>
                   </td>
                 </tr>
+                {adjustFor === p._id && (
+                  <tr className="adjust-row">
+                    <td colSpan={9}>
+                      <RunningAdjust
+                        selected={p}
+                        selectedId={p._id}
+                        busy={false}
+                        isLive={isLive}
+                        livePhrase={livePhrase}
+                        fmt={fmt}
+                        pnlClass={pnlClass}
+                        act={act}
+                        api={api}
+                      />
+                    </td>
+                  </tr>
+                )}
+                </React.Fragment>
               ))}
               {tq.total === 0 && (
                 <tr>
@@ -354,6 +377,18 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
   });
   const [edit, setEdit] = useState(null);
   const [draft, setDraft] = useState({});
+  const [newTag, setNewTag] = useState("");
+
+  const createTag = () => {
+    const name = newTag.trim().toUpperCase().replace(/\s+/g, "_");
+    if (!name) return;
+    if (tags.some((t) => t.name === name)) return;
+    act(async () => {
+      await api.saveTag({ name, defaults: { ...STRATEGY_DEFAULTS_TEMPLATE } });
+      if (refresh) await refresh();
+    }, `Created tag ${name}`);
+    setNewTag("");
+  };
 
   const startEdit = (t) => {
     setEdit(t.name);
@@ -414,6 +449,25 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
           Edit flags, execution, tgt/SL, hedge, and monitoring here once — every portfolio under the
           tag inherits them. Use Apply → All to push onto existing inactive portfolios.
         </p>
+        <div className="clone-bar">
+          <span className="pct-label">New tag</span>
+          <input
+            value={newTag}
+            onChange={(e) => setNewTag(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && createTag()}
+            placeholder="e.g. EXPIRY_DAY, HEDGED_IC…"
+            style={{ minWidth: 220 }}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!newTag.trim()}
+            onClick={createTag}
+          >
+            Add Tag
+          </button>
+          <span className="hint-inline">Create as many tags as you need — saved on disk.</span>
+        </div>
         <TableToolbar
           q={tq.q}
           setQ={tq.setQ}
@@ -484,6 +538,20 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
                         >
                           SqOff
                         </button>
+                        {t.name !== "DEFAULT" && (
+                          <button
+                            className="btn btn-ghost"
+                            title="Delete tag (blocked while portfolios use it)"
+                            onClick={() =>
+                              act(async () => {
+                                await api.deleteTag(t.name);
+                                if (refresh) await refresh();
+                              }, `Deleted tag ${t.name}`)
+                            }
+                          >
+                            Del
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

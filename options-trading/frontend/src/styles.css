@@ -1542,6 +1542,54 @@ th.sorted {
   }
 }
 
+.top-freeze {
+  position: sticky;
+  top: 0;
+  z-index: 80;
+  background:
+    linear-gradient(180deg, #f7f3ea 0%, var(--bg) 78%, rgba(247, 243, 234, 0));
+  padding-top: 6px;
+  margin-top: -6px;
+  box-shadow: 0 10px 18px -16px rgba(30, 30, 30, 0.45);
+}
+
+.top-freeze .topbar {
+  margin-bottom: 10px;
+}
+
+.top-freeze .ticker {
+  margin-bottom: 8px;
+}
+
+.top-freeze .tabs {
+  margin-bottom: 10px;
+}
+
+.filter-bar,
+.bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.bulk-bar {
+  padding: 8px 10px;
+  border: 1px solid rgba(196, 92, 38, 0.35);
+  border-radius: 8px;
+  background: rgba(196, 92, 38, 0.07);
+}
+
+tr.row-checked td {
+  background: rgba(15, 107, 76, 0.08);
+}
+
+tr.adjust-row > td {
+  background: rgba(15, 107, 76, 0.045);
+  padding: 10px 12px;
+}
+
 .running-adjust {
   display: grid;
   gap: 10px;

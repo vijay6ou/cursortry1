@@ -358,12 +358,11 @@ export default function App({ onLock }) {
     return () => clearInterval(id);
   }, [refresh]);
 
-  // LIVE MTM: poll broker RMS often so Net PnL chart gets tick-by-tick samples
+  // Balance (margin + RMS fallback) — Net PnL itself ticks from /positions
   useEffect(() => {
-    const ms = broker?.is_live && inPnlSession() ? 3000 : 12000;
-    const id = setInterval(refreshBalance, ms);
+    const id = setInterval(refreshBalance, 10000);
     return () => clearInterval(id);
-  }, [refreshBalance, broker?.is_live]);
+  }, [refreshBalance]);
 
   useEffect(() => {
     const id = setInterval(refreshTags, 15000);
@@ -695,9 +694,12 @@ export default function App({ onLock }) {
     [positions]
   );
   const balancePnl = useMemo(() => rmsNetPnl(balance), [balance]);
-  // Prefer broker RMS net when available (matches net positions desk total)
+  // Broker-terminal MTM = Σ position (unrealized live LTP + realized). RMS limits
+  // lag badly on Jainam, so only use them when there are no position rows at all.
   const totalPnl =
-    balancePnl != null && broker?.is_live ? balancePnl : positionsPnl;
+    broker?.is_live && positions.length === 0 && balancePnl != null
+      ? balancePnl
+      : positionsPnl;
   const unrealizedSum = useMemo(
     () => positions.reduce((s, p) => s + (Number(p.unrealized_pnl) || 0), 0),
     [positions]
@@ -855,6 +857,7 @@ export default function App({ onLock }) {
           </div>
         ))}
       </div>
+      <div className="top-freeze">
       <header className="topbar">
         <div className="brand">
           <h1>
@@ -889,11 +892,9 @@ export default function App({ onLock }) {
           </span>
           <span
             className={`pill tabular ${pnlClass(totalPnl)}`}
-            title={
-              balancePnl != null
-                ? `Broker RMS Unrealized+Realized · positions Σ ${fmt(positionsPnl)} (U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)})`
-                : `Positions Σ Unrealized+Realized (U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)})`
-            }
+            title={`Broker positions live MTM · U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)}${
+              balancePnl != null ? ` · RMS ${fmt(balancePnl)}` : ""
+            }`}
           >
             Net PnL <strong className="mono">{fmt(totalPnl)}</strong>
           </span>
@@ -1025,6 +1026,7 @@ export default function App({ onLock }) {
           </button>
         ))}
       </nav>
+      </div>
 
       {tab === "builder" && (
         <div className="grid-2 builder-layout">
