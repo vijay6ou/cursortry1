@@ -90,7 +90,8 @@ export default function RunningAdjust({
       <div className="running-adjust-head">
         <strong>Running Adjust</strong>
         <span className="muted">
-          Re-execute · add/exit qty · add/delete legs (saved on disk)
+          Adjust qty / legs — changes only touch the adjusted amount, and Tgt/SL
+          re-baseline to the adjusted book (Save Adjust to confirm)
         </span>
       </div>
 
@@ -108,6 +109,17 @@ export default function RunningAdjust({
           }
         >
           Re-execute
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          title="Save Adjust — commit the adjusted quantities into this portfolio so Target/SL work on the new values (auto-runs after every adjust too)"
+          onClick={() =>
+            act(() => api.syncQty(selectedId), "Adjusted qty saved — Tgt/SL on new values")
+          }
+        >
+          Save Adjust
         </button>
         <span className="pct-label">All legs</span>
         {PCT_CHIPS.map((pct) => (

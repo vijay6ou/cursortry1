@@ -145,6 +145,8 @@ export const api = {
     return req(`/api/portfolios/${id}/legs/${legId}?${q}`, { method: "DELETE" });
   },
   portfolioStorage: () => req("/api/portfolios/_meta/storage"),
+  syncQty: (id) => req(`/api/portfolios/${id}/sync-qty`, { method: "POST" }),
+  pnlToday: () => req("/api/pnl/today"),
   orders: (pid) =>
     req(`/api/orders${pid ? `?portfolio_id=${pid}` : ""}`),
   cancelOrder: (id) => req(`/api/orders/${id}/cancel`, { method: "POST" }),

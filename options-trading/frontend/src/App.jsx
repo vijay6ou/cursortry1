@@ -11,6 +11,46 @@ import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/Filterable
 
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
+const ACTIVITY_KEY = "apex_fo_activity";
+const TAB_KEY = "apex_fo_tab";
+const DRAFT_KEY = "apex_fo_builder_draft";
+const SELECTED_KEY = "apex_fo_selected_pid";
+
+function loadActivity() {
+  try {
+    const a = JSON.parse(localStorage.getItem(ACTIVITY_KEY) || "[]");
+    return Array.isArray(a) ? a.slice(0, 400) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadDraftConfig() {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const cfg = JSON.parse(raw);
+    return cfg && typeof cfg === "object" && Array.isArray(cfg.legs) ? cfg : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Merge tick arrays, dedupe on ~2s buckets, keep chronological order. */
+function mergePnlSamples(a, b) {
+  const seen = new Set();
+  const out = [];
+  [...(a || []), ...(b || [])]
+    .filter((s) => Number.isFinite(s?.t) && Number.isFinite(s?.pnl))
+    .sort((x, y) => x.t - y.t)
+    .forEach((s) => {
+      const k = Math.round(s.t / 2000);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(s);
+    });
+  return out.slice(-6000);
+}
 
 function fmtLogTs(d = new Date()) {
   return new Intl.DateTimeFormat("en-GB", {
@@ -221,7 +261,13 @@ function Field({ label, children, className = "" }) {
 }
 
 export default function App({ onLock }) {
-  const [tab, setTab] = useState("builder");
+  const [tab, setTab] = useState(() => {
+    try {
+      return localStorage.getItem(TAB_KEY) || "builder";
+    } catch {
+      return "builder";
+    }
+  });
   const [underlyings, setUnderlyings] = useState([]);
   const [templates, setTemplates] = useState([]);
   const [enums, setEnums] = useState(null);
@@ -232,14 +278,43 @@ export default function App({ onLock }) {
   const [conn, setConn] = useState(null);
   const [posDraft, setPosDraft] = useState({}); // trading_symbol -> {value}
   const [tags, setTags] = useState([]);
-  const [config, setConfig] = useState(defaultConfig);
+  const [config, setConfig] = useState(() => loadDraftConfig() || defaultConfig());
   const [expiries, setExpiries] = useState([]);
-  const [selectedId, setSelectedId] = useState(null);
+  const [selectedId, setSelectedId] = useState(() => {
+    try {
+      return localStorage.getItem(SELECTED_KEY) || null;
+    } catch {
+      return null;
+    }
+  });
   const [msg, setMsg] = useState(null);
   const [err, setErr] = useState(null);
   const [failToasts, setFailToasts] = useState([]);
-  const [activityLog, setActivityLog] = useState([]);
+  const [activityLog, setActivityLog] = useState(() => loadActivity());
   const [pnlSamples, setPnlSamples] = useState(() => loadPnlSamples());
+
+  // —— dashboard memory: everything survives refresh/deploy ——
+  useEffect(() => {
+    try {
+      localStorage.setItem(TAB_KEY, tab);
+    } catch {}
+  }, [tab]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVITY_KEY, JSON.stringify(activityLog.slice(0, 400)));
+    } catch {}
+  }, [activityLog]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(config));
+    } catch {}
+  }, [config]);
+  useEffect(() => {
+    try {
+      if (selectedId) localStorage.setItem(SELECTED_KEY, selectedId);
+      else localStorage.removeItem(SELECTED_KEY);
+    } catch {}
+  }, [selectedId]);
   const [editorTab, setEditorTab] = useState("entry");
   const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -344,7 +419,8 @@ export default function App({ onLock }) {
         setEnums(en);
         const ex = await api.expiries("NIFTY");
         setExpiries(ex);
-        setConfig((c) => ({ ...c, expiry: ex[0] }));
+        // Don't clobber a restored draft's expiry
+        setConfig((c) => (c.expiry ? c : { ...c, expiry: ex[0] }));
         await refreshTags();
         await refresh();
       } catch (e) {
@@ -718,6 +794,37 @@ export default function App({ onLock }) {
       return next;
     });
   }, [totalPnl, positions, balance]);
+
+  // Hydrate the MTM chart from the server-recorded ticks (real memory —
+  // survives refresh, other devices, and deploys)
+  const hydratePnl = useCallback(async () => {
+    try {
+      const r = await api.pnlToday();
+      const day = r?.date;
+      const server = (r?.samples || [])
+        .map((s) => ({
+          t: Number(s.ts) || Date.parse(s.t),
+          pnl: Number(s.pnl),
+          date: day,
+          minute: Number(s.minute),
+        }))
+        .filter((s) => Number.isFinite(s.t) && Number.isFinite(s.pnl));
+      if (!server.length) return;
+      setPnlSamples((prev) => {
+        const next = mergePnlSamples(prev, server);
+        savePnlSamples(next);
+        return next;
+      });
+    } catch {
+      /* server history optional */
+    }
+  }, []);
+
+  useEffect(() => {
+    hydratePnl();
+    const id = setInterval(hydratePnl, 30000);
+    return () => clearInterval(id);
+  }, [hydratePnl]);
 
   const spotU = underlyings.find((u) => u.symbol === config.symbol);
   const valuePerLot = selected?.value_per_lot ?? null;

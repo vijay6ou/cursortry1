@@ -766,6 +766,48 @@ class PortfolioEngine:
                     self._exit_leg(rt, leg, qty=qty, reason="PartExit")
                 else:
                     self._enter_leg(rt, leg, qty_override=qty, part_entry=True)
+            # Auto-commit adjusted qty so Tgt/SL math tracks the real book
+            self._sync_lots_to_filled(rt)
+            self.persist()
+            return rt
+
+    def _sync_lots_to_filled(self, rt: PortfolioRuntime) -> None:
+        """Align leg.config.lots (used by value/Greeks/monetary Tgt-SL math) to
+        the actually filled qty, and re-baseline the combined entry premium to
+        the adjusted book's average entries."""
+        lot = max(1, int(instrument_master.lot_size(rt.config.symbol) or 1))
+        changed = []
+        entry_cp = 0.0
+        entry_legs = 0
+        for leg in rt.legs:
+            if leg.status in (LegStatus.OPEN, LegStatus.PARTIAL) and leg.filled_qty:
+                new_lots = max(1, round(leg.filled_qty / lot))
+                if new_lots != leg.config.lots:
+                    changed.append(f"L{leg.config.id} {leg.config.lots}→{new_lots} lots")
+                    leg.config.lots = new_lots
+            if (
+                leg.status in (LegStatus.OPEN, LegStatus.PARTIAL)
+                and leg.avg_entry_price
+            ):
+                entry_cp += signed_premium(
+                    leg.config.transaction.value, leg.avg_entry_price, 1
+                )
+                entry_legs += 1
+        if entry_legs and rt.status in (
+            PortfolioStatus.ACTIVE,
+            PortfolioStatus.EXECUTING,
+            PortfolioStatus.MONITORING,
+        ):
+            rt.entry_combined_premium = round(entry_cp, 2)
+        if changed:
+            rt.messages.append("Adjusted qty saved: " + ", ".join(changed))
+        self._refresh_values(rt)
+
+    def sync_adjusted_qty(self, pid: str) -> PortfolioRuntime:
+        """Save Adjust — commit adjusted quantities into the running config."""
+        with self._lock:
+            rt = self._require(pid)
+            self._sync_lots_to_filled(rt)
             self.persist()
             return rt
 
@@ -819,6 +861,7 @@ class PortfolioEngine:
                 self._resolve_leg_strike(rt, leg)
                 self._enter_leg(rt, leg)
             rt.messages.append(f"Added leg {new_id} {leg_cfg.transaction.value} {leg_cfg.option_type.value}")
+            self._sync_lots_to_filled(rt)
             self.persist()
             return rt
 
@@ -835,6 +878,7 @@ class PortfolioEngine:
             rt.config.legs = [c for c in rt.config.legs if c.id != leg_id]
             # re-number kept for display stability — keep original ids
             rt.messages.append(f"Deleted leg {leg_id}")
+            self._sync_lots_to_filled(rt)
             self.persist()
             return rt
 
@@ -868,9 +912,46 @@ class PortfolioEngine:
                             rt.messages.append(f"Error: {exc}")
                     self._tick_strategy_limits()
                     self._tick_user_limits()
+                self._record_pnl_tick()
             except Exception:
                 logger.exception("monitor loop error")
             time.sleep(0.35)
+
+    _PNL_SESSION_START = dtime(9, 15)
+    _PNL_SESSION_END = dtime(15, 40)
+    _pnl_last_sample = 0.0
+
+    def _record_pnl_tick(self) -> None:
+        """Server-side MTM memory: append broker Net PnL every ~3s during session.
+
+        Survives browser refresh/deploys — the UI hydrates the chart from disk.
+        """
+        now_mono = time.monotonic()
+        if now_mono - self._pnl_last_sample < 3.0:
+            return
+        ist = now_ist()
+        t = ist.time()
+        if t < self._PNL_SESSION_START or t > self._PNL_SESSION_END:
+            return
+        self._pnl_last_sample = now_mono
+        try:
+            positions = broker.list_positions()
+            pnl = round(sum(float(p.pnl or 0) for p in positions), 2)
+            if not positions:
+                return
+            from app.storage.portfolio_store import append_pnl_tick
+
+            append_pnl_tick(
+                ist.strftime("%Y-%m-%d"),
+                {
+                    "t": ist.isoformat(timespec="seconds"),
+                    "ts": int(time.time() * 1000),
+                    "minute": round(t.hour * 60 + t.minute + t.second / 60.0, 3),
+                    "pnl": pnl,
+                },
+            )
+        except Exception as exc:
+            logger.debug("pnl tick failed: %s", exc)
 
     def _tick_portfolio(self, rt: PortfolioRuntime) -> None:
         if rt.status in (

@@ -105,6 +105,40 @@ def save_snapshots(snapshots: list[dict[str, Any]]) -> None:
                 pass
 
 
+def pnl_ticks_path(day: str) -> Path:
+    """day = IST date 'YYYY-MM-DD' — JSONL file of {t, minute, pnl} ticks."""
+    return data_dir() / f"pnl_ticks_{day}.jsonl"
+
+
+def append_pnl_tick(day: str, tick: dict[str, Any]) -> None:
+    try:
+        with _lock:
+            with pnl_ticks_path(day).open("a", encoding="utf-8") as f:
+                f.write(json.dumps(tick, default=str) + "\n")
+    except Exception as exc:
+        logger.error("Failed to append pnl tick: %s", exc)
+
+
+def load_pnl_ticks(day: str) -> list[dict[str, Any]]:
+    path = pnl_ticks_path(day)
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception as exc:
+        logger.error("Failed to load pnl ticks: %s", exc)
+    return out
+
+
 def runtime_to_snapshot(rt: Any) -> dict[str, Any]:
     cfg = rt.config.model_dump(mode="json")
     return {

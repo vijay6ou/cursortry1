@@ -689,6 +689,28 @@ def reexecute_portfolio(pid: str, body: ReexecuteBody = ReexecuteBody()):
         raise HTTPException(400, str(e))
 
 
+@router.post("/portfolios/{pid}/sync-qty")
+def sync_adjusted_qty(pid: str):
+    """Save Adjust — commit part-entered/exited quantities into the leg configs
+    so value, Greeks and monetary Target/SL evaluate on the adjusted book."""
+    try:
+        return engine.sync_adjusted_qty(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/pnl/today")
+def pnl_today():
+    """Server-recorded Net PnL / MTM ticks for today's IST session (survives refresh)."""
+    from app.engine.market_clock import now_ist
+    from app.storage.portfolio_store import load_pnl_ticks
+
+    day = now_ist().strftime("%Y-%m-%d")
+    return {"date": day, "samples": load_pnl_ticks(day)}
+
+
 class AddLegBody(BaseModel):
     leg: dict
     enter: bool = True
