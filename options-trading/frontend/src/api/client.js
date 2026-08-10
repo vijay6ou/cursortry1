@@ -125,6 +125,24 @@ export const api = {
     }),
   part: (body) =>
     req("/api/portfolios/part", { method: "POST", body: JSON.stringify(body) }),
+  reexecute: (id, confirm) =>
+    req(`/api/portfolios/${id}/reexecute`, {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
+    }),
+  addPortfolioLeg: (id, leg, enter = true, confirm) =>
+    req(`/api/portfolios/${id}/legs`, {
+      method: "POST",
+      body: JSON.stringify({ leg, enter, confirm }),
+    }),
+  deletePortfolioLeg: (id, legId, exitFirst = true, confirm) => {
+    const q = new URLSearchParams({
+      exit_first: exitFirst ? "true" : "false",
+    });
+    if (confirm) q.set("confirm", confirm);
+    return req(`/api/portfolios/${id}/legs/${legId}?${q}`, { method: "DELETE" });
+  },
+  portfolioStorage: () => req("/api/portfolios/_meta/storage"),
   orders: (pid) =>
     req(`/api/orders${pid ? `?portfolio_id=${pid}` : ""}`),
   cancelOrder: (id) => req(`/api/orders/${id}/cancel`, { method: "POST" }),

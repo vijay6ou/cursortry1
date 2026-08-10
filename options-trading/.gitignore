@@ -10,3 +10,5 @@ dist/
 .env
 .coverage
 htmlcov/
+data/
+!data/.gitkeep

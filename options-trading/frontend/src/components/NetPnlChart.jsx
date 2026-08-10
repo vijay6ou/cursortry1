@@ -1,9 +1,8 @@
 import React, { useMemo } from "react";
 
-/** IST minutes since midnight for market session 09:15 → 15:40 */
+/** IST session window for chart axis 09:15 → 15:40 */
 const SESSION_START = 9 * 60 + 15;
 const SESSION_END = 15 * 60 + 40;
-const BUCKET_MIN = 3;
 
 export function nowIstParts(d = new Date()) {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -27,7 +26,7 @@ export function nowIstParts(d = new Date()) {
 
 export function istMinutes(d = new Date()) {
   const p = nowIstParts(d);
-  return p.hour * 60 + p.minute;
+  return p.hour * 60 + p.minute + Number(p.second) / 60;
 }
 
 export function inPnlSession(d = new Date()) {
@@ -35,71 +34,47 @@ export function inPnlSession(d = new Date()) {
   return m >= SESSION_START && m <= SESSION_END;
 }
 
-export function bucketIndex(d = new Date()) {
-  const m = istMinutes(d);
-  if (m < SESSION_START || m > SESSION_END) return -1;
-  return Math.floor((m - SESSION_START) / BUCKET_MIN);
-}
-
-export function bucketLabel(idx) {
-  const start = SESSION_START + idx * BUCKET_MIN;
-  const h = Math.floor(start / 60);
-  const m = start % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-
 /**
- * Push a live PnL sample into 3-minute IST buckets (09:15–15:40).
- * samples: [{ t, pnl, bucket, date }]
+ * Record raw broker MTM / Net PnL tick (no averaging).
+ * samples: [{ t, pnl, date, minute }]
  */
 export function recordPnlSample(samples, pnl, d = new Date()) {
   const parts = nowIstParts(d);
-  const b = bucketIndex(d);
-  if (b < 0 || !Number.isFinite(pnl)) return samples;
-  const next = [...(samples || [])];
-  // Drop other days
-  const kept = next.filter((s) => s.date === parts.date);
-  kept.push({ t: d.getTime(), pnl: Number(pnl), bucket: b, date: parts.date });
-  // Cap raw ticks
-  return kept.slice(-2000);
+  if (!inPnlSession(d) || !Number.isFinite(pnl)) return samples || [];
+  const kept = (samples || []).filter((s) => s.date === parts.date);
+  kept.push({
+    t: d.getTime(),
+    pnl: Number(pnl),
+    date: parts.date,
+    minute: istMinutes(d),
+  });
+  // Keep dense ticks for the session (~4s poll → ~ few thousand max)
+  return kept.slice(-5000);
 }
 
-export function bucketAverages(samples, date) {
-  const day = date || nowIstParts().date;
-  const buckets = new Map();
-  for (const s of samples || []) {
-    if (s.date !== day) continue;
-    const arr = buckets.get(s.bucket) || [];
-    arr.push(s.pnl);
-    buckets.set(s.bucket, arr);
-  }
-  const maxBucket = Math.floor((SESSION_END - SESSION_START) / BUCKET_MIN);
-  const points = [];
-  for (let i = 0; i <= maxBucket; i++) {
-    const arr = buckets.get(i);
-    if (!arr || !arr.length) {
-      points.push({ bucket: i, label: bucketLabel(i), avg: null, n: 0 });
-    } else {
-      const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
-      points.push({ bucket: i, label: bucketLabel(i), avg, n: arr.length });
-    }
-  }
-  return points;
+function fmtAxisMinute(m) {
+  const h = Math.floor(m / 60);
+  const mm = Math.floor(m % 60);
+  return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
 /**
- * SVG chart — 3-minute average Net PnL from market open to 15:40 IST.
+ * SVG chart — live broker Net PnL / MTM, tick-by-tick across the session.
  */
 export default function NetPnlChart({ samples, fmt, height = 220 }) {
-  const points = useMemo(() => bucketAverages(samples), [samples]);
-  const plotted = points.filter((p) => p.avg != null);
+  const day = nowIstParts().date;
+  const ticks = useMemo(
+    () => (samples || []).filter((s) => s.date === day && Number.isFinite(s.pnl)),
+    [samples, day]
+  );
+
   const w = 920;
   const h = height;
   const pad = { l: 54, r: 16, t: 16, b: 36 };
   const innerW = w - pad.l - pad.r;
   const innerH = h - pad.t - pad.b;
 
-  const vals = plotted.map((p) => p.avg);
+  const vals = ticks.map((p) => p.pnl);
   let minV = vals.length ? Math.min(...vals, 0) : -1;
   let maxV = vals.length ? Math.max(...vals, 0) : 1;
   if (minV === maxV) {
@@ -107,34 +82,36 @@ export default function NetPnlChart({ samples, fmt, height = 220 }) {
     maxV += 1;
   }
   const span = maxV - minV || 1;
+  const spanM = SESSION_END - SESSION_START || 1;
 
-  const xAt = (i) => pad.l + (i / Math.max(points.length - 1, 1)) * innerW;
+  const xAt = (minute) => pad.l + ((minute - SESSION_START) / spanM) * innerW;
   const yAt = (v) => pad.t + (1 - (v - minV) / span) * innerH;
 
-  const path = plotted
+  const path = ticks
     .map((p, idx) => {
-      const x = xAt(p.bucket);
-      const y = yAt(p.avg);
+      const x = xAt(p.minute ?? SESSION_START);
+      const y = yAt(p.pnl);
       return `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
 
   const zeroY = yAt(0);
-  const last = plotted.length ? plotted[plotted.length - 1] : null;
-  const tickEvery = 10; // ~30 min labels
+  const last = ticks.length ? ticks[ticks.length - 1] : null;
+  const xTicks = [];
+  for (let m = SESSION_START; m <= SESSION_END; m += 30) xTicks.push(m);
 
   return (
     <div className="pnl-chart-wrap">
       <div className="pnl-chart-head">
-        <strong>Net PnL · 3-min average</strong>
+        <strong>Net PnL · live MTM (tick-by-tick)</strong>
         <span className="muted">
-          IST 09:15 → 15:40 · {plotted.length} buckets with data
-          {last ? ` · last ${last.label} avg ${fmt ? fmt(last.avg) : last.avg}` : ""}
+          Broker terminal · IST 09:15 → 15:40 · {ticks.length} ticks
+          {last
+            ? ` · last ${fmtAxisMinute(last.minute)} = ${fmt ? fmt(last.pnl) : last.pnl}`
+            : ""}
         </span>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} className="pnl-chart" role="img" aria-label="Net PnL chart">
-        <rect x="0" y="0" width={w} height={h} fill="transparent" />
-        {/* zero line */}
+      <svg viewBox={`0 0 ${w} ${h}`} className="pnl-chart" role="img" aria-label="Net PnL tick chart">
         <line
           x1={pad.l}
           x2={w - pad.r}
@@ -143,59 +120,48 @@ export default function NetPnlChart({ samples, fmt, height = 220 }) {
           stroke="rgba(120,130,140,0.45)"
           strokeDasharray="4 4"
         />
-        {/* y labels */}
         {[maxV, 0, minV].map((v, i) => (
-          <text
-            key={i}
-            x={pad.l - 8}
-            y={yAt(v) + 4}
-            textAnchor="end"
-            className="pnl-chart-label"
-          >
+          <text key={i} x={pad.l - 8} y={yAt(v) + 4} textAnchor="end" className="pnl-chart-label">
             {fmt ? fmt(v, 0) : Math.round(v)}
           </text>
         ))}
-        {/* x labels */}
-        {points.map((p, i) =>
-          i % tickEvery === 0 || i === points.length - 1 ? (
-            <text
-              key={p.bucket}
-              x={xAt(p.bucket)}
-              y={h - 10}
-              textAnchor="middle"
-              className="pnl-chart-label"
-            >
-              {p.label}
-            </text>
-          ) : null
-        )}
+        {xTicks.map((m) => (
+          <text
+            key={m}
+            x={xAt(m)}
+            y={h - 10}
+            textAnchor="middle"
+            className="pnl-chart-label"
+          >
+            {fmtAxisMinute(m)}
+          </text>
+        ))}
         {path && (
           <path
             d={path}
             fill="none"
-            stroke={last && last.avg >= 0 ? "var(--ok)" : "var(--danger)"}
-            strokeWidth="2.2"
+            stroke={last && last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
+            strokeWidth="1.8"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
         )}
-        {plotted.map((p) => (
+        {last && (
           <circle
-            key={p.bucket}
-            cx={xAt(p.bucket)}
-            cy={yAt(p.avg)}
-            r="2.4"
-            fill={p.avg >= 0 ? "var(--ok)" : "var(--danger)"}
+            cx={xAt(last.minute)}
+            cy={yAt(last.pnl)}
+            r="3.2"
+            fill={last.pnl >= 0 ? "var(--ok)" : "var(--danger)"}
           >
             <title>
-              {p.label} · avg {fmt ? fmt(p.avg) : p.avg} · n={p.n}
+              {fmtAxisMinute(last.minute)} · {fmt ? fmt(last.pnl) : last.pnl}
             </title>
           </circle>
-        ))}
+        )}
       </svg>
-      {!plotted.length && (
+      {!ticks.length && (
         <div className="muted" style={{ padding: "4px 2px 8px" }}>
-          Collecting samples during market hours (09:15–15:40 IST)…
+          Waiting for live broker MTM ticks during market hours…
         </div>
       )}
     </div>

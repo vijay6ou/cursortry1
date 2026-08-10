@@ -464,6 +464,19 @@ def list_portfolios():
     return [p.model_dump(mode="json") for p in engine.list_portfolios()]
 
 
+@router.get("/portfolios/_meta/storage")
+def portfolio_storage_info():
+    from app.storage.portfolio_store import data_dir, portfolios_path
+
+    path = portfolios_path()
+    return {
+        "data_dir": str(data_dir()),
+        "portfolios_file": str(path),
+        "exists": path.exists(),
+        "count": len(engine.list_portfolios()),
+    }
+
+
 @router.get("/portfolios/{pid}")
 def get_portfolio(pid: str):
     rt = engine.get_portfolio(pid)
@@ -625,6 +638,65 @@ def part_entry_exit(req: PartEntryExitRequest):
         return engine.part_entry_exit(
             req.portfolio_id, req.leg_id, req.value, req.action
         ).model_dump(mode="json")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+class ReexecuteBody(BaseModel):
+    confirm: Optional[str] = None
+
+
+@router.post("/portfolios/{pid}/reexecute")
+def reexecute_portfolio(pid: str, body: ReexecuteBody = ReexecuteBody()):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready(body.confirm)
+    try:
+        return engine.reexecute(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+class AddLegBody(BaseModel):
+    leg: dict
+    enter: bool = True
+    confirm: Optional[str] = None
+
+
+@router.post("/portfolios/{pid}/legs")
+def add_portfolio_leg(pid: str, body: AddLegBody):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready(body.confirm)
+    try:
+        from app.models.schemas import LegConfig
+
+        leg = LegConfig.model_validate(body.leg)
+        return engine.add_leg_running(pid, leg, enter=body.enter).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+class DeleteLegBody(BaseModel):
+    exit_first: bool = True
+    confirm: Optional[str] = None
+
+
+@router.delete("/portfolios/{pid}/legs/{leg_id}")
+def delete_portfolio_leg(pid: str, leg_id: int, exit_first: bool = True, confirm: Optional[str] = None):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready(confirm)
+    try:
+        return engine.delete_leg_running(pid, leg_id, exit_first=exit_first).model_dump(
+            mode="json"
+        )
+    except KeyError:
+        raise HTTPException(404, "Not found")
     except Exception as e:
         raise HTTPException(400, str(e))
 

@@ -186,11 +186,66 @@ class PortfolioEngine:
         if self._running:
             return
         self._running = True
+        self.load_persisted()
         from app.brokers.runtime import runtime
 
         runtime.ensure_started()
         self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="engine")
         self._thread.start()
+
+    def persist(self) -> None:
+        """Write all portfolio configs + status to disk."""
+        try:
+            from app.storage.portfolio_store import runtime_to_snapshot, save_snapshots
+
+            with self._lock:
+                snaps = [runtime_to_snapshot(rt) for rt in self.portfolios.values()]
+            save_snapshots(snaps)
+        except Exception as exc:
+            logger.exception("Portfolio persist failed: %s", exc)
+
+    def load_persisted(self) -> int:
+        """Rehydrate portfolios from disk (as DISABLED — safe after restart)."""
+        try:
+            from app.models.schemas import PortfolioConfig
+            from app.storage.portfolio_store import load_snapshots, portfolios_path
+
+            snaps = load_snapshots()
+            if not snaps:
+                logger.info("No persisted portfolios at %s", portfolios_path())
+                return 0
+            n = 0
+            with self._lock:
+                for snap in snaps:
+                    cfg_raw = snap.get("config") or snap
+                    try:
+                        cfg = PortfolioConfig.model_validate(cfg_raw)
+                    except Exception as exc:
+                        logger.warning("Skip bad portfolio snapshot: %s", exc)
+                        continue
+                    if cfg.id in self.portfolios:
+                        continue
+                    # Always reload as DISABLED — user re-executes intentionally
+                    rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.DISABLED)
+                    rt.legs = [
+                        LegRuntime(
+                            config=leg,
+                            status=LegStatus.IDLE if leg.idle else LegStatus.PENDING,
+                        )
+                        for leg in cfg.legs
+                    ]
+                    msgs = snap.get("messages") or []
+                    if msgs:
+                        rt.messages.extend([str(m) for m in msgs[-5:]])
+                    rt.messages.append("Restored from disk after restart")
+                    self.portfolios[cfg.id] = rt
+                    self._refresh_values(rt)
+                    n += 1
+            logger.info("Loaded %s portfolios from %s", n, portfolios_path())
+            return n
+        except Exception as exc:
+            logger.exception("Portfolio load failed: %s", exc)
+            return 0
 
     def stop(self) -> None:
         self._running = False
@@ -231,15 +286,24 @@ class PortfolioEngine:
             rt.legs = [LegRuntime(config=leg, status=LegStatus.IDLE if leg.idle else LegStatus.PENDING) for leg in config.legs]
             self.portfolios[config.id] = rt
             self._refresh_values(rt)
-            return rt
+        self.persist()
+        return rt
 
-    def update_portfolio(self, config: PortfolioConfig) -> PortfolioRuntime:
+    def update_portfolio(self, config: PortfolioConfig, *, allow_active: bool = False) -> PortfolioRuntime:
         with self._lock:
             existing = self.portfolios.get(config.id)
             if not existing:
                 return self.create_portfolio(config)
             if existing.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING, PortfolioStatus.MONITORING):
-                raise ValueError("Cannot update an active portfolio — mark completed first")
+                if not allow_active:
+                    existing.config.name = config.name or existing.config.name
+                    existing.config.strategy_tag = config.strategy_tag or existing.config.strategy_tag
+                    existing.config.default_lots = config.default_lots or existing.config.default_lots
+                    self.persist()
+                    raise ValueError(
+                        "Portfolio is running — use Running Adjust (add/exit qty, add/delete legs) "
+                        "or SqOff/Complete first to rewrite the full template"
+                    )
             for i, leg in enumerate(config.legs, start=1):
                 leg.id = i
                 if not leg.expiry:
@@ -251,7 +315,8 @@ class PortfolioEngine:
             ]
             self.portfolios[config.id] = rt
             self._refresh_values(rt)
-            return rt
+        self.persist()
+        return rt
 
     def delete_portfolio(self, pid: str) -> bool:
         with self._lock:
@@ -261,7 +326,8 @@ class PortfolioEngine:
             if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
                 raise ValueError("Square off or complete portfolio before delete")
             del self.portfolios[pid]
-            return True
+        self.persist()
+        return True
 
     def list_portfolios(self) -> list[PortfolioRuntime]:
         with self._lock:
@@ -555,11 +621,13 @@ class PortfolioEngine:
             if not manual and not self._day_allowed(rt.config, now):
                 rt.messages.append("Not scheduled to run today")
                 rt.status = PortfolioStatus.FAILED
+                self.persist()
                 return rt
 
             if not self._check_gap_conditions(rt):
                 rt.status = PortfolioStatus.FAILED
                 rt.messages.append("Gap / day-open conditions failed")
+                self.persist()
                 return rt
 
             rt.status = PortfolioStatus.EXECUTING
@@ -571,6 +639,7 @@ class PortfolioEngine:
             if not self._premium_gap_ok(rt):
                 rt.status = PortfolioStatus.MONITORING
                 rt.messages.append("Premium gap condition not met — monitoring")
+                self.persist()
                 return rt
 
             # Combined wait & trade — do not place until combined premium crosses WT level
@@ -581,6 +650,7 @@ class PortfolioEngine:
                     rt.messages.append(
                         f"Combined W&T armed @ {rt._combined_wt} — waiting before entry"
                     )
+                    self.persist()
                     return rt
 
             # Range breakout setup
@@ -588,15 +658,18 @@ class PortfolioEngine:
                 self._setup_range_breakout(rt)
                 rt.status = PortfolioStatus.MONITORING
                 rt.messages.append("Range breakout armed")
+                self.persist()
                 return rt
 
             self._place_entry_legs(rt)
+            self.persist()
             return rt
 
     def square_off(self, pid: str, reason: str = "Manual") -> PortfolioRuntime:
         with self._lock:
             rt = self._require(pid)
             self._square_off_portfolio(rt, reason)
+            self.persist()
             return rt
 
     def mark_completed(self, pid: str) -> PortfolioRuntime:
@@ -604,6 +677,7 @@ class PortfolioEngine:
         rt.status = PortfolioStatus.COMPLETED
         rt.completed_at = self.now()
         rt.messages.append("Marked completed — monitoring stopped")
+        self.persist()
         return rt
 
     def reset_portfolio(self, pid: str) -> PortfolioRuntime:
@@ -619,6 +693,7 @@ class PortfolioEngine:
         self.portfolios[pid] = new_rt
         self._refresh_values(new_rt)
         new_rt.messages.append("Portfolio reset")
+        self.persist()
         return new_rt
 
     def strategy_square_off(self, tag: str) -> list[str]:
@@ -650,8 +725,18 @@ class PortfolioEngine:
             legs = rt.legs if leg_id is None else [l for l in rt.legs if l.config.id == leg_id]
             lot_size = instrument_master.lot_size(rt.config.symbol)
             for leg in legs:
-                if leg.status not in (LegStatus.OPEN, LegStatus.PARTIAL):
-                    continue
+                if action == "entry":
+                    # Allow add-qty on open legs, or (re)enter pending/idle
+                    if leg.status not in (
+                        LegStatus.OPEN,
+                        LegStatus.PARTIAL,
+                        LegStatus.PENDING,
+                        LegStatus.IDLE,
+                    ):
+                        continue
+                else:
+                    if leg.status not in (LegStatus.OPEN, LegStatus.PARTIAL):
+                        continue
                 qty = self._calc_part_qty(leg, value, action, lot_size)
                 if qty <= 0:
                     continue
@@ -659,6 +744,72 @@ class PortfolioEngine:
                     self._exit_leg(rt, leg, qty=qty, reason="PartExit")
                 else:
                     self._enter_leg(rt, leg, qty_override=qty, part_entry=True)
+            self.persist()
+            return rt
+
+    def reexecute(self, pid: str) -> PortfolioRuntime:
+        """Reset completed/squared-off book to DISABLED then execute again."""
+        with self._lock:
+            rt = self._require(pid)
+            if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
+                # Already running — punch remaining pending legs
+                return self.execute(pid, manual=True)
+            if rt.status in (
+                PortfolioStatus.SQUARED_OFF,
+                PortfolioStatus.COMPLETED,
+                PortfolioStatus.FAILED,
+            ):
+                self.reset_portfolio(pid)
+        return self.execute(pid, manual=True)
+
+    def add_leg_running(self, pid: str, leg_cfg: "LegConfig", *, enter: bool = True) -> PortfolioRuntime:
+        """Append a leg to a live portfolio and optionally enter it now."""
+        with self._lock:
+            rt = self._require(pid)
+            if rt.status not in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+                PortfolioStatus.DISABLED,
+            ):
+                raise ValueError("Can only add legs to active/disabled portfolios")
+            new_id = max((l.config.id for l in rt.legs), default=0) + 1
+            leg_cfg.id = new_id
+            if not leg_cfg.expiry:
+                leg_cfg.expiry = rt.config.expiry
+            if not leg_cfg.lots:
+                leg_cfg.lots = rt.config.default_lots
+            rt.config.legs.append(leg_cfg)
+            leg = LegRuntime(
+                config=leg_cfg,
+                status=LegStatus.IDLE if leg_cfg.idle else LegStatus.PENDING,
+            )
+            rt.legs.append(leg)
+            if enter and not leg_cfg.idle and rt.status in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+            ):
+                self._resolve_leg_strike(rt, leg)
+                self._enter_leg(rt, leg)
+            rt.messages.append(f"Added leg {new_id} {leg_cfg.transaction.value} {leg_cfg.option_type.value}")
+            self.persist()
+            return rt
+
+    def delete_leg_running(self, pid: str, leg_id: int, *, exit_first: bool = True) -> PortfolioRuntime:
+        """Exit (optional) and remove a leg from a running portfolio."""
+        with self._lock:
+            rt = self._require(pid)
+            leg = next((l for l in rt.legs if l.config.id == leg_id), None)
+            if not leg:
+                raise ValueError(f"Leg {leg_id} not found")
+            if exit_first and leg.status in (LegStatus.OPEN, LegStatus.PARTIAL):
+                self._exit_leg(rt, leg, reason="DeleteLeg")
+            rt.legs = [l for l in rt.legs if l.config.id != leg_id]
+            rt.config.legs = [c for c in rt.config.legs if c.id != leg_id]
+            # re-number kept for display stability — keep original ids
+            rt.messages.append(f"Deleted leg {leg_id}")
+            self.persist()
             return rt
 
     def apply_predefined(self, pid: str, strategy_name: str) -> PortfolioRuntime:

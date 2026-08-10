@@ -6,8 +6,8 @@ import PositionsPanel from "./components/PositionsPanel";
 import OptionChainPanel from "./components/OptionChainPanel";
 import ActivityLog from "./components/ActivityLog";
 import NetPnlChart, { inPnlSession, nowIstParts, recordPnlSample } from "./components/NetPnlChart";
+import RunningAdjust from "./components/RunningAdjust";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
-import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./components/TableTools";
 
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
@@ -35,7 +35,7 @@ function loadPnlSamples() {
 
 function savePnlSamples(samples) {
   try {
-    localStorage.setItem(PNL_SAMPLES_KEY, JSON.stringify(samples.slice(-2000)));
+    localStorage.setItem(PNL_SAMPLES_KEY, JSON.stringify(samples.slice(-5000)));
   } catch {
     /* ignore */
   }
@@ -244,7 +244,6 @@ export default function App({ onLock }) {
   const [showOverrides, setShowOverrides] = useState(false);
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
-  const [partValue, setPartValue] = useState("1");
   const [broker, setBroker] = useState(null);
 
   const selected = useMemo(
@@ -359,10 +358,12 @@ export default function App({ onLock }) {
     return () => clearInterval(id);
   }, [refresh]);
 
+  // LIVE MTM: poll broker RMS often so Net PnL chart gets tick-by-tick samples
   useEffect(() => {
-    const id = setInterval(refreshBalance, 12000);
+    const ms = broker?.is_live && inPnlSession() ? 3000 : 12000;
+    const id = setInterval(refreshBalance, ms);
     return () => clearInterval(id);
-  }, [refreshBalance]);
+  }, [refreshBalance, broker?.is_live]);
 
   useEffect(() => {
     const id = setInterval(refreshTags, 15000);
@@ -612,11 +613,15 @@ export default function App({ onLock }) {
       delete payload.id;
 
       let rt;
-      const canUpdate =
-        selectedId &&
+      const running =
         selected &&
-        selected.status !== "Active" &&
-        selected.status !== "Executing";
+        ["Active", "Executing", "Monitoring"].includes(selected.status);
+      if (running) {
+        throw new Error(
+          "Portfolio is running — use Running Adjust (add/exit qty, add/delete legs) or SqOff first. Template Save is blocked while live."
+        );
+      }
+      const canUpdate = !!(selectedId && selected);
 
       if (canUpdate) {
         try {
@@ -702,7 +707,7 @@ export default function App({ onLock }) {
     [positions]
   );
 
-  // Sample Net PnL into 3-minute IST buckets during session
+  // Record each live broker Net PnL / MTM reading (tick-by-tick, no averaging)
   useEffect(() => {
     if (!inPnlSession()) return;
     setPnlSamples((prev) => {
@@ -710,7 +715,7 @@ export default function App({ onLock }) {
       savePnlSamples(next);
       return next;
     });
-  }, [totalPnl, positions]);
+  }, [totalPnl, positions, balance]);
 
   const spotU = underlyings.find((u) => u.symbol === config.symbol);
   const valuePerLot = selected?.value_per_lot ?? null;
@@ -1768,103 +1773,17 @@ export default function App({ onLock }) {
                         Reset
                       </button>
                     </div>
-                    <div className="actions-row" style={{ alignItems: "center" }}>
-                      <span className="pct-label">Part</span>
-                      {PCT_CHIPS.map((pct) => (
-                        <button
-                          key={`pe-${pct}`}
-                          type="button"
-                          className="pct-chip"
-                          disabled={busy}
-                          onClick={() =>
-                            act(
-                              () =>
-                                api.part({
-                                  portfolio_id: selectedId,
-                                  value: pct,
-                                  action: "exit",
-                                }),
-                              `Part exit ${pct}`
-                            )
-                          }
-                        >
-                          Exit {pct}
-                        </button>
-                      ))}
-                      <input
-                        style={{ width: 90 }}
-                        value={partValue}
-                        onChange={(e) => setPartValue(e.target.value)}
-                        placeholder="1 or 50%"
-                      />
-                      <button
-                        className="btn"
-                        onClick={() =>
-                          act(
-                            () =>
-                              api.part({
-                                portfolio_id: selectedId,
-                                value: partValue,
-                                action: "entry",
-                              }),
-                            "Part entry done"
-                          )
-                        }
-                      >
-                        Part Entry
-                      </button>
-                      <button
-                        className="btn"
-                        onClick={() =>
-                          act(
-                            () =>
-                              api.part({
-                                portfolio_id: selectedId,
-                                value: partValue,
-                                action: "exit",
-                              }),
-                            "Part exit done"
-                          )
-                        }
-                      >
-                        Part Exit
-                      </button>
-                    </div>
-                    {selected.messages?.length > 0 && (
-                      <div className="msg">{selected.messages.slice(-3).join(" · ")}</div>
-                    )}
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Leg</th>
-                            <th>Side</th>
-                            <th>Strike</th>
-                            <th>LTP</th>
-                            <th>Avg</th>
-                            <th>Status</th>
-                            <th>PnL</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {selected.legs?.map((l) => (
-                            <tr key={l.config.id}>
-                              <td className="mono">{l.config.id}</td>
-                              <td>
-                                {l.config.transaction} {l.config.option_type}
-                              </td>
-                              <td className="mono">{l.resolved_strike ?? "—"}</td>
-                              <td className="mono">{fmt(l.ltp)}</td>
-                              <td className="mono">{fmt(l.avg_entry_price)}</td>
-                              <td>
-                                <span className={`badge ${l.status}`}>{l.status}</span>
-                              </td>
-                              <td className={`mono ${pnlClass(l.pnl)}`}>{fmt(l.pnl)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <RunningAdjust
+                      selected={selected}
+                      selectedId={selectedId}
+                      busy={busy}
+                      isLive={!!broker?.is_live}
+                      livePhrase={LIVE_PHRASE}
+                      fmt={fmt}
+                      pnlClass={pnlClass}
+                      act={act}
+                      api={api}
+                    />
                   </>
                 )}
                 {!selected && (

@@ -68,6 +68,10 @@ export function PortfoliosPanel({
         </button>
       </div>
       <div className="panel-body">
+        <p className="muted" style={{ margin: "0 0 8px" }}>
+          Saved to disk — survive API restarts. Use <strong>Adj</strong> for Running Adjust
+          (add/exit qty, add/delete legs) or <strong>Re↗</strong> to re-execute.
+        </p>
         <TableToolbar
           q={tq.q}
           setQ={tq.setQ}
@@ -156,6 +160,25 @@ export function PortfoliosPanel({
                         }}
                       >
                         ▶
+                      </button>
+                      <button
+                        className="btn"
+                        title="Re-execute (reset completed book or finish pending)"
+                        onClick={() =>
+                          act(
+                            () => api.reexecute(p._id, isLive ? livePhrase : undefined),
+                            `Re-exec · ${p._name}`
+                          )
+                        }
+                      >
+                        Re↗
+                      </button>
+                      <button
+                        className="btn"
+                        title="Open in builder for Running Adjust"
+                        onClick={() => loadPortfolio(p)}
+                      >
+                        Adj
                       </button>
                       <button
                         className="btn"
