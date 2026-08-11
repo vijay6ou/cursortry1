@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 def test_dashboard_state_and_minute_books_survive_reopen(tmp_path, monkeypatch):
@@ -129,3 +129,28 @@ def test_orders_cancel_control_has_a_registered_backend_route():
         for method in getattr(route, "methods", set())
     }
     assert ("/orders/{order_id}/cancel", "POST") in routes
+
+
+def test_monitoring_modes_follow_dashboard_cadence():
+    from app.core.enums import MonitoringType
+    from app.engine.portfolio_engine import PortfolioEngine
+
+    engine = PortfolioEngine()
+    now = datetime(2026, 8, 11, 10, 0, 30)
+
+    assert engine._monitor_due("p", "rt", MonitoringType.REALTIME, 99, now)
+    assert not engine._monitor_due("p", "close", MonitoringType.MINUTE_CLOSE, 1, now)
+    assert not engine._monitor_due(
+        "p", "close", MonitoringType.MINUTE_CLOSE, 1, now.replace(second=59)
+    )
+    assert engine._monitor_due(
+        "p", "close", MonitoringType.MINUTE_CLOSE, 1, now + timedelta(minutes=1)
+    )
+
+    assert engine._monitor_due("p", "interval", MonitoringType.INTERVAL, 3, now)
+    assert not engine._monitor_due(
+        "p", "interval", MonitoringType.INTERVAL, 3, now + timedelta(minutes=2)
+    )
+    assert engine._monitor_due(
+        "p", "interval", MonitoringType.INTERVAL, 3, now + timedelta(minutes=3)
+    )

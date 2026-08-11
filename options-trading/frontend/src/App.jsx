@@ -525,6 +525,7 @@ export default function App({ onLock }) {
   const [simPaused, setSimPaused] = useState(false);
   const [broker, setBroker] = useState(null);
   const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
+  const [workspaceSaveState, setWorkspaceSaveState] = useState("loading");
 
   // Server workspace is the deployment-safe copy. Local storage remains a fast
   // offline fallback while the API boots.
@@ -552,7 +553,10 @@ export default function App({ onLock }) {
       } catch {
         // Keep the local fallback; normal API status handling covers outages.
       } finally {
-        if (!cancelled) setWorkspaceHydrated(true);
+        if (!cancelled) {
+          setWorkspaceHydrated(true);
+          setWorkspaceSaveState("ready");
+        }
       }
     })();
     return () => {
@@ -563,6 +567,7 @@ export default function App({ onLock }) {
   useEffect(() => {
     if (!workspaceHydrated) return undefined;
     const id = setTimeout(() => {
+      setWorkspaceSaveState("saving");
       api
         .saveDashboardWorkspace({
           version: 1,
@@ -573,7 +578,8 @@ export default function App({ onLock }) {
           show_overrides: showOverrides,
           draft: config,
         })
-        .catch(() => {});
+        .then(() => setWorkspaceSaveState("saved"))
+        .catch(() => setWorkspaceSaveState("error"));
     }, 600);
     return () => clearTimeout(id);
   }, [
@@ -1418,6 +1424,16 @@ export default function App({ onLock }) {
           </span>
           <span className="pill tabular">
             Pos <strong>{String(positions.length).padStart(2, "\u00a0")}</strong>
+          </span>
+          <span
+            className={`pill memory-save ${workspaceSaveState === "error" ? "pnl-neg" : ""}`}
+            title={
+              workspaceSaveState === "error"
+                ? "Dashboard draft could not reach durable server memory"
+                : "Builder and navigation state are stored in durable server memory"
+            }
+          >
+            Memory <strong>{workspaceSaveState.toUpperCase()}</strong>
           </span>
           <span
             className={`pill tabular ${pnlClass(totalPnl)}`}

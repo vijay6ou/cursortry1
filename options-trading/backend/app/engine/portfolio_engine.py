@@ -16,6 +16,7 @@ from app.core.enums import (
     GreekValueType,
     LegsExecution,
     LegStatus,
+    MonitoringType,
     OnAction,
     OnLegFail,
     OptionType,
@@ -166,6 +167,7 @@ class PortfolioEngine:
         self._sim_clock: Optional[datetime] = None  # None = use wall clock
         self._use_sim_clock = False
         self._last_dashboard_minute: Optional[str] = None
+        self._monitor_marks: dict[tuple[str, str], float | str] = {}
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
@@ -1081,8 +1083,17 @@ class PortfolioEngine:
         if not force and minute_key == self._last_dashboard_minute:
             return
         try:
-            orders = [o.model_dump(mode="json") for o in broker.list_orders()]
-            positions = [p.model_dump(mode="json") for p in broker.list_positions()]
+            capture_errors: list[str] = []
+            try:
+                orders = [o.model_dump(mode="json") for o in broker.list_orders()]
+            except Exception as exc:
+                orders = []
+                capture_errors.append(f"orders: {exc}")
+            try:
+                positions = [p.model_dump(mode="json") for p in broker.list_positions()]
+            except Exception as exc:
+                positions = []
+                capture_errors.append(f"positions: {exc}")
             with self._lock:
                 portfolios = [
                     rt.model_dump(mode="json") for rt in self.portfolios.values()
@@ -1092,7 +1103,11 @@ class PortfolioEngine:
             from app.brokers.runtime import broker_status
             from app.storage.dashboard_store import save_minute_snapshot
 
-            status = broker_status()
+            try:
+                status = broker_status()
+            except Exception as exc:
+                status = {"trading_mode": "UNKNOWN", "error": str(exc)}
+                capture_errors.append(f"broker_status: {exc}")
             save_minute_snapshot(
                 captured,
                 {
@@ -1105,6 +1120,7 @@ class PortfolioEngine:
                     "positions": positions,
                     "strategy_tags": tags,
                     "users": users,
+                    "capture_errors": capture_errors,
                 },
             )
             self._last_dashboard_minute = minute_key
@@ -1224,11 +1240,41 @@ class PortfolioEngine:
                     if now.time() >= leg.config.start_time:
                         self._enter_leg(rt, leg)
                 elif leg.status == LegStatus.REENTRY_WAITING:
-                    self._check_reentry(rt, leg)
+                    if self._monitor_due(
+                        rt.config.id,
+                        f"reentry:{leg.config.id}",
+                        cfg.other.reentry.monitoring_type,
+                        cfg.other.reentry.minute_or_interval,
+                        now,
+                    ):
+                        self._check_reentry(rt, leg)
 
             # targets / SL
-            self._monitor_leg_tgt_sl(rt)
-            self._monitor_combined_tgt_sl(rt)
+            target_due = self._monitor_due(
+                rt.config.id,
+                "leg_target",
+                cfg.other.leg_tgt_monitoring,
+                cfg.other.leg_tgt_minute_or_interval,
+                now,
+            )
+            sl_due = self._monitor_due(
+                rt.config.id,
+                "leg_sl",
+                cfg.other.leg_sl_monitoring,
+                cfg.other.leg_sl_minute_or_interval,
+                now,
+            )
+            self._monitor_leg_tgt_sl(
+                rt, check_target=target_due, check_sl=sl_due
+            )
+            if self._monitor_due(
+                rt.config.id,
+                "combined",
+                cfg.other.combined_monitoring,
+                cfg.other.combined_minute_or_interval,
+                now,
+            ):
+                self._monitor_combined_tgt_sl(rt)
             self._monitor_ce_pe_pnl(rt)
 
             # all legs done?
@@ -1240,6 +1286,33 @@ class PortfolioEngine:
                     rt.status = PortfolioStatus.COMPLETED
                     rt.completed_at = now
                     self._note(rt, "Portfolio completed")
+
+    def _monitor_due(
+        self,
+        portfolio_id: str,
+        channel: str,
+        monitoring: MonitoringType,
+        interval_minutes: int,
+        now: datetime,
+    ) -> bool:
+        """Honor Realtime, MinuteClose and N-minute monitoring UI settings."""
+        if monitoring == MonitoringType.REALTIME:
+            return True
+        key = (portfolio_id, channel)
+        if monitoring == MonitoringType.MINUTE_CLOSE:
+            minute_key = now.strftime("%Y-%m-%dT%H:%M")
+            previous = self._monitor_marks.get(key)
+            self._monitor_marks[key] = minute_key
+            # The first observation arms the channel; the next minute is the
+            # first genuinely closed minute.
+            return previous is not None and previous != minute_key
+        interval_seconds = max(1, int(interval_minutes or 1)) * 60
+        stamp = now.timestamp()
+        previous = self._monitor_marks.get(key)
+        if isinstance(previous, (int, float)) and stamp - previous < interval_seconds:
+            return False
+        self._monitor_marks[key] = stamp
+        return True
 
     def _tick_monitoring_entry(self, rt: PortfolioRuntime, now: datetime) -> None:
         cfg = rt.config
@@ -2017,7 +2090,15 @@ class PortfolioEngine:
         sign = direction if is_target else -direction
         return round(entry_ul + sign * move, 2)
 
-    def _monitor_leg_tgt_sl(self, rt: PortfolioRuntime) -> None:
+    def _monitor_leg_tgt_sl(
+        self,
+        rt: PortfolioRuntime,
+        *,
+        check_target: bool = True,
+        check_sl: bool = True,
+    ) -> None:
+        if not check_target and not check_sl:
+            return
         for leg in list(rt.legs):
             if leg.status != LegStatus.OPEN:
                 continue
@@ -2025,11 +2106,13 @@ class PortfolioEngine:
             leg.ltp = price
 
             # profit lock / trail target
-            self._update_leg_profit_trail(rt, leg)
-            self._update_leg_sl_trail(rt, leg)
+            if check_target:
+                self._update_leg_profit_trail(rt, leg)
+            if check_sl:
+                self._update_leg_sl_trail(rt, leg)
 
-            hit_tgt = self._leg_target_hit(rt, leg, price)
-            hit_sl = self._leg_sl_hit(rt, leg, price)
+            hit_tgt = check_target and self._leg_target_hit(rt, leg, price)
+            hit_sl = check_sl and self._leg_sl_hit(rt, leg, price)
 
             if hit_tgt:
                 self._handle_leg_action(rt, leg, is_target=True, trailing=False)
