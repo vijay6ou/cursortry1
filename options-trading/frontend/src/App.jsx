@@ -698,6 +698,13 @@ export default function App({ onLock }) {
       setOrders(o);
       setPositions(pos);
       setBroker(b);
+      if (b?.is_live && b?.jainam?.interactive_logged_in) {
+        try {
+          setDayPnl(await api.brokerDayPnl());
+        } catch {
+          /* ignore */
+        }
+      }
     } catch (e) {
       /* ignore transient */
     }
