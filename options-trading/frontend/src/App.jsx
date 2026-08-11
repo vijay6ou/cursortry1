@@ -431,6 +431,15 @@ const defaultConfig = () => ({
   enabled: true,
 });
 
+function configFingerprint(value) {
+  if (!value) return "";
+  const copy = structuredClone(value);
+  delete copy.id;
+  delete copy.created_at;
+  delete copy.updated_at;
+  return JSON.stringify(copy);
+}
+
 function fmt(n, d = 2) {
   if (n === null || n === undefined || Number.isNaN(n)) return "—";
   return Number(n).toLocaleString("en-IN", {
@@ -594,6 +603,10 @@ export default function App({ onLock }) {
   const selected = useMemo(
     () => portfolios.find((p) => p.config.id === selectedId) || null,
     [portfolios, selectedId]
+  );
+  const hasUnsavedChanges = useMemo(
+    () => !!selected && configFingerprint(config) !== configFingerprint(selected.config),
+    [config, selected]
   );
 
   const logEvent = useCallback((level, text, details = {}, kind = "event") => {
@@ -1007,6 +1020,7 @@ export default function App({ onLock }) {
         rt = await api.createPortfolio(payload);
         setSelectedId(rt.config.id);
       }
+      setConfig(structuredClone(rt.config));
       flash(
         `Saved ${rt.config.name}`,
         false,
@@ -1247,7 +1261,8 @@ export default function App({ onLock }) {
   const valueAllLots =
     selected?.value_all_lots ??
     (valuePerLot != null ? valuePerLot * (config.default_lots || 1) : null);
-  const receivePremium = selected?.receive_premium ?? null;
+  const receivePremium =
+    valueAllLots == null ? null : Math.max(0, -Number(valueAllLots || 0));
   const connState = conn?.connection_state || conn?.connection?.state || (broker?.is_live ? "…" : "SIM");
   const connDetail = conn?.connection?.detail || broker?.warning || "";
   const connClass =
@@ -1511,27 +1526,29 @@ export default function App({ onLock }) {
               Use Simulator
             </button>
           </HelpTip>
-          <HelpTip
-            title="Pause / Resume feed"
-            how="Pauses the SIM price feed so spots freeze. Useful when building a portfolio without ticks moving. Does not cancel open orders."
-          >
-            <button
-              className="btn"
-              onClick={() =>
-                act(
-                  async () => {
-                    const r = await api.sim({ paused: !simPaused });
-                    setSimPaused(r.paused);
-                    return r;
-                  },
-                  simPaused ? "Feed resumed" : "Feed paused",
-                  { kind: "feed", details: { paused: !simPaused } }
-                )
-              }
+          {!broker?.is_live && (
+            <HelpTip
+              title="Pause / Resume simulator feed"
+              how="Pauses only the SIM price feed so spots freeze. It never affects LIVE market data and does not cancel open orders."
             >
-              {simPaused ? "Resume Feed" : "Pause Feed"}
-            </button>
-          </HelpTip>
+              <button
+                className="btn"
+                onClick={() =>
+                  act(
+                    async () => {
+                      const r = await api.sim({ paused: !simPaused });
+                      setSimPaused(r.paused);
+                      return r;
+                    },
+                    simPaused ? "Simulator feed resumed" : "Simulator feed paused",
+                    { kind: "feed", details: { paused: !simPaused } }
+                  )
+                }
+              >
+                {simPaused ? "Resume SIM Feed" : "Pause SIM Feed"}
+              </button>
+            </HelpTip>
+          )}
           <HelpTip
             title="User SqOff"
             how="Emergency square-off for the SIMULATOR user — exits every open SIM portfolio book. Use when you want a clean slate."
@@ -1624,7 +1641,14 @@ export default function App({ onLock }) {
             <div className="panel-head">
               <h2>Options Portfolio Execution</h2>
               <div className="actions-row">
-                <button className="btn" disabled={busy} onClick={() => setConfig(defaultConfig())}>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setSelectedId(null);
+                    setConfig(defaultConfig());
+                  }}
+                >
                   New
                 </button>
                 <button
@@ -2333,7 +2357,18 @@ export default function App({ onLock }) {
                       >
                         <button
                           className="btn btn-primary"
-                          disabled={busy || (broker?.is_live && connState !== "LIVE")}
+                          title={
+                            hasUnsavedChanges
+                              ? "Save the draft before executing; execution always uses server-saved settings."
+                              : broker?.is_live
+                                ? "Execute LIVE"
+                                : "Execute in Simulator"
+                          }
+                          disabled={
+                            busy ||
+                            hasUnsavedChanges ||
+                            (broker?.is_live && connState !== "LIVE")
+                          }
                           onClick={() =>
                             executePortfolio(selectedId, selected?.config?.name || selectedId)
                           }
@@ -2346,22 +2381,25 @@ export default function App({ onLock }) {
                           Feed not LIVE — {connDetail || "login / ping first"}
                         </span>
                       )}
-                      <button
-                        className="btn"
-                        disabled={busy}
-                        onClick={() =>
-                          act(() => api.enable(selectedId), "Enabled / monitoring", {
-                            kind: "portfolio",
-                            details: {
-                              portfolio_id: selectedId,
-                              portfolio_name: selected?.config?.name,
-                              action: "enable",
-                            },
-                          })
-                        }
-                      >
-                        Enable
-                      </button>
+                      {selected?.config?.entry?.execution_mode !== "Manual" && (
+                        <button
+                          className="btn"
+                          disabled={busy}
+                          title="Arm this automatic portfolio and wait for its configured entry condition."
+                          onClick={() =>
+                            act(() => api.enable(selectedId), "Auto entry armed", {
+                              kind: "portfolio",
+                              details: {
+                                portfolio_id: selectedId,
+                                portfolio_name: selected?.config?.name,
+                                action: "enable",
+                              },
+                            })
+                          }
+                        >
+                          Arm Auto Entry
+                        </button>
+                      )}
                       <button
                         className="btn btn-danger"
                         disabled={busy}
@@ -2445,6 +2483,8 @@ export default function App({ onLock }) {
           act={act}
           executePortfolio={executePortfolio}
           isLive={!!broker?.is_live}
+          connLive={connState === "LIVE"}
+          busy={busy}
           livePhrase={LIVE_PHRASE}
           loadPortfolio={loadPortfolio}
           refresh={refresh}

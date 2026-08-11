@@ -421,11 +421,15 @@ class SimControl(BaseModel):
 
 @router.post("/market/sim")
 def sim_control(req: SimControl):
+    # This endpoint is deliberately simulator-only. Using the runtime proxy here
+    # previously let the "Pause SIM feed" control freeze LIVE market data.
+    from app.market.feed import market_data as simulator_market
+
     if req.speed is not None:
-        market_data.speed = max(0.1, min(req.speed, 20))
+        simulator_market.speed = max(0.1, min(req.speed, 20))
     if req.paused is not None:
-        market_data.paused = req.paused
-    state = {"speed": market_data.speed, "paused": market_data.paused}
+        simulator_market.paused = req.paused
+    state = {"speed": simulator_market.speed, "paused": simulator_market.paused}
     try:
         from app.storage.dashboard_store import save_state
 
@@ -618,14 +622,20 @@ def _require_live_ready(phrase: Optional[str] = None) -> None:
         return
     from app.brokers.jainam_xts import jainam_client
 
-    if jainam_client.interactive_logged_in:
-        return
-    if phrase == settings.live_confirm_phrase:
-        return
-    raise HTTPException(
-        400,
-        f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
-    )
+    if not jainam_client.interactive_logged_in:
+        if phrase != settings.live_confirm_phrase:
+            raise HTTPException(
+                400,
+                f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
+            )
+        raise HTTPException(400, "Login to Jainam before LIVE execution")
+    from app.brokers.runtime import broker_status as live_status
+
+    status = live_status()
+    state = (status.get("connection") or {}).get("state")
+    if state != "LIVE":
+        detail = (status.get("connection") or {}).get("detail") or state or "unknown"
+        raise HTTPException(409, f"LIVE execution blocked: market feed is {detail}")
 
 
 @router.post("/portfolios/{pid}/execute")

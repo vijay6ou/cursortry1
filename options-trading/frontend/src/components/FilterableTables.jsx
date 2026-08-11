@@ -13,6 +13,8 @@ export function PortfoliosPanel({
   act,
   executePortfolio,
   isLive = false,
+  connLive = false,
+  busy = false,
   livePhrase = "I_UNDERSTAND_LIVE_ORDERS",
   loadPortfolio,
   refresh,
@@ -156,7 +158,14 @@ export function PortfoliosPanel({
                     <div className="actions-row">
                       <button
                         className="btn"
-                        title={isLive ? "Execute LIVE" : "Execute"}
+                        title={
+                          isLive && !connLive
+                            ? "LIVE execution blocked until the market feed is healthy"
+                            : isLive
+                              ? "Execute LIVE"
+                              : "Execute"
+                        }
+                        disabled={isLive && !connLive}
                         onClick={() => {
                           if (executePortfolio) {
                             executePortfolio(p._id, p._name);
@@ -184,7 +193,12 @@ export function PortfoliosPanel({
                       </button>
                       <button
                         className="btn"
-                        title="Re-execute: clones this portfolio and punches the copy — current book untouched"
+                        title={
+                          isLive && !connLive
+                            ? "LIVE re-execution blocked until the market feed is healthy"
+                            : "Re-execute: clones this portfolio and punches the copy — current book untouched"
+                        }
+                        disabled={isLive && !connLive}
                         onClick={() =>
                           act(
                             () => api.reexecute(p._id, isLive ? livePhrase : undefined),
@@ -260,7 +274,7 @@ export function PortfoliosPanel({
                       <RunningAdjust
                         selected={p}
                         selectedId={p._id}
-                        busy={false}
+                        busy={busy}
                         isLive={isLive}
                         livePhrase={livePhrase}
                         fmt={fmt}
@@ -460,6 +474,7 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
   });
   const [edit, setEdit] = useState(null);
   const [draft, setDraft] = useState({});
+  const [limits, setLimits] = useState({ max_profit: "", max_loss: "" });
   const [newTag, setNewTag] = useState("");
 
   const createTag = () => {
@@ -477,6 +492,10 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
     setEdit(t.name);
     // Merge template so Target/SL/etc. never appear blank
     setDraft({ ...STRATEGY_DEFAULTS_TEMPLATE, ...(t.defaults || {}) });
+    setLimits({
+      max_profit: t.max_profit ?? "",
+      max_loss: t.max_loss ?? "",
+    });
   };
 
   const saveDefaults = () => {
@@ -514,7 +533,12 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
     }
     act(
       async () => {
-        await api.saveTag({ ...tag, defaults: cleaned });
+        await api.saveTag({
+          ...tag,
+          max_profit: limits.max_profit === "" ? null : Number(limits.max_profit),
+          max_loss: limits.max_loss === "" ? null : Number(limits.max_loss),
+          defaults: cleaned,
+        });
         if (refresh) await refresh();
       },
       `Saved strategy settings for ${edit}`
@@ -649,14 +673,42 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
           </table>
         </div>
         {edit && (
-          <StrategyTagEditor
-            tagName={edit}
-            draft={draft}
-            setDraft={setDraft}
-            onSave={saveDefaults}
-            onCancel={() => setEdit(null)}
-            enums={enums}
-          />
+          <div className="stack">
+            <div className="grid-form tag-risk-limits">
+              <div className="field">
+                <label>Strategy Max Profit</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={limits.max_profit}
+                  onChange={(e) =>
+                    setLimits((cur) => ({ ...cur, max_profit: e.target.value }))
+                  }
+                  placeholder="No limit"
+                />
+              </div>
+              <div className="field">
+                <label>Strategy Max Loss</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={limits.max_loss}
+                  onChange={(e) =>
+                    setLimits((cur) => ({ ...cur, max_loss: e.target.value }))
+                  }
+                  placeholder="No limit"
+                />
+              </div>
+            </div>
+            <StrategyTagEditor
+              tagName={edit}
+              draft={draft}
+              setDraft={setDraft}
+              onSave={saveDefaults}
+              onCancel={() => setEdit(null)}
+              enums={enums}
+            />
+          </div>
         )}
       </div>
     </div>

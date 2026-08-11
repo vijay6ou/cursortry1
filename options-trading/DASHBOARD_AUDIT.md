@@ -20,6 +20,11 @@ monitoring, and deployment storage.
 | User risk settings and SIM feed controls survive | Users, pause/speed, and explicit SIM/LIVE mode choice are stored in durable state. |
 | Orders → Cancel | The UI already called the endpoint, but the backend code was unreachable and unregistered. The POST route is now registered and tested. |
 | Monitoring dropdowns affect behavior | Realtime, MinuteClose, and Interval now gate leg target, leg SL, combined target/SL, and re-entry evaluation at their configured cadence. |
+| Pause Feed cannot freeze LIVE prices | The control is hidden in LIVE mode and the backend endpoint now addresses the simulator feed directly rather than the active runtime proxy. |
+| Builder cannot execute stale edits | Execute is disabled while the selected portfolio differs from the draft, Save refreshes the draft from the server response, and New clears the old selection. |
+| LIVE execution uses one safety gate | Builder and Portfolios controls disable while the feed is unhealthy; backend execute/re-execute/adjust routes also reject non-LIVE feed state. |
+| Premium and strategy limits are real | Receive Premium derives from net credit instead of a nonexistent runtime field; Strategy Max Profit/Loss can now be edited, saved, and enforced. |
+| Manual Enable ambiguity removed | Manual portfolios show Execute only. Automatic portfolios show the accurately named Arm Auto Entry action. |
 
 ## Important deployment truth
 
@@ -99,6 +104,12 @@ Back up this directory off-host. There is currently no automated remote backup.
     but Jainam response-shape drift, partial fills, reconnects, duplicate broker
     callbacks, and crash-between-place-and-checkpoint scenarios need a fake XTS
     integration harness before relying on unattended recovery.
+13. **Roll preview still has two implementations.** The Positions UI computes
+    its first preview locally while the LIVE backend has a broker-aware dry-run.
+    Use the backend dry-run as the authoritative preview before punching.
+14. **User SqOff does not guarantee account-flat.** It exits active engine
+    portfolios but does not necessarily flatten Option Chain quick trades,
+    broker-orphan positions, or books no longer linked to an engine portfolio.
 
 ## Recommended next sequence
 

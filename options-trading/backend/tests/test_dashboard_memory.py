@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 
 def test_dashboard_state_and_minute_books_survive_reopen(tmp_path, monkeypatch):
@@ -154,3 +155,54 @@ def test_monitoring_modes_follow_dashboard_cadence():
     assert engine._monitor_due(
         "p", "interval", MonitoringType.INTERVAL, 3, now + timedelta(minutes=3)
     )
+
+
+def test_sim_pause_never_touches_active_live_feed(monkeypatch):
+    from app.api.routes import SimControl, sim_control
+    from app.brokers.runtime import runtime
+    from app.market.feed import market_data as simulator_market
+
+    previous_market = runtime.market
+    previous_paused = simulator_market.paused
+    fake_live = SimpleNamespace(paused=False)
+    try:
+        runtime.market = fake_live
+        simulator_market.paused = False
+        result = sim_control(SimControl(paused=True))
+        assert result["paused"] is True
+        assert simulator_market.paused is True
+        assert fake_live.paused is False
+    finally:
+        runtime.market = previous_market
+        simulator_market.paused = previous_paused
+
+
+def test_live_execution_requires_healthy_market_feed(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import routes
+    from app.brokers import runtime as runtime_module
+    from app.brokers.jainam_xts import jainam_client
+
+    settings = SimpleNamespace(
+        is_live=True,
+        live_confirm_phrase="I_UNDERSTAND_LIVE_ORDERS",
+    )
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(jainam_client, "interactive_logged_in", True)
+    monkeypatch.setattr(
+        runtime_module,
+        "broker_status",
+        lambda: {
+            "connection": {
+                "state": "DEGRADED",
+                "detail": "feed stale",
+            }
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes._require_live_ready("I_UNDERSTAND_LIVE_ORDERS")
+    assert exc.value.status_code == 409
+    assert "feed stale" in str(exc.value.detail)
