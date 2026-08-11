@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+
+def test_dashboard_state_and_minute_books_survive_reopen(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.storage.dashboard_store import (
+        load_minute_snapshots,
+        load_state,
+        save_minute_snapshot,
+        save_state,
+        storage_status,
+    )
+
+    save_state(
+        "dashboard_workspace",
+        {"tab": "running", "selected_id": "p-1", "draft": {"legs": [1, 2]}},
+    )
+    assert load_state("dashboard_workspace")["selected_id"] == "p-1"
+
+    captured = datetime(2026, 8, 11, 9, 31, 5)
+    first = {
+        "trading_mode": "SIM",
+        "portfolios": [{"config": {"id": "p-1"}, "legs": [{"filled_qty": 25}]}],
+        "orders": [{"id": "o-1", "filled_qty": 25}],
+        "positions": [{"id": "pos-1", "pnl": 125.5}],
+    }
+    save_minute_snapshot(captured, first)
+
+    # A later tick in the same minute replaces the minute with the most recent
+    # complete book rather than creating ambiguous duplicate points.
+    latest = {
+        **first,
+        "orders": [*first["orders"], {"id": "o-2", "filled_qty": 25}],
+        "positions": [{"id": "pos-1", "pnl": 150.0}],
+    }
+    save_minute_snapshot(captured.replace(second=58), latest)
+
+    rows = load_minute_snapshots("2026-08-11")
+    assert len(rows) == 1
+    assert rows[0]["minute"] == "09:31"
+    assert rows[0]["net_pnl"] == 150.0
+    assert rows[0]["order_count"] == 2
+    assert rows[0]["payload"]["portfolios"][0]["legs"][0]["filled_qty"] == 25
+    assert storage_status()["integrity"] == "ok"
+
+
+def test_atomic_portfolio_checkpoint_recovers_previous_good_file(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.storage.portfolio_store import (
+        load_snapshots,
+        portfolios_path,
+        save_snapshots,
+    )
+
+    save_snapshots([{"runtime": {"config": {"id": "first"}}}])
+    save_snapshots([{"runtime": {"config": {"id": "second"}}}])
+    portfolios_path().write_text("{truncated", encoding="utf-8")
+
+    recovered = load_snapshots()
+    assert recovered[0]["runtime"]["config"]["id"] == "first"
+
+
+def test_simulator_book_is_restored(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.core.enums import (
+        Exchange,
+        OptionType,
+        OrderStatus,
+        OrderType,
+        Product,
+        TransactionType,
+    )
+    from app.models.schemas import Order, Position
+    from app.brokers.simulator import SimulatorBroker
+
+    broker = SimulatorBroker()
+    order = Order(
+        id="order-1",
+        portfolio_id="portfolio-1",
+        portfolio_name="Recovery",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol="NIFTY26AUG25000CE",
+        transaction=TransactionType.SELL,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        order_type=OrderType.MARKET,
+        qty=25,
+        filled_qty=25,
+        avg_price=100,
+        status=OrderStatus.COMPLETE,
+    )
+    position = Position(
+        portfolio_id="portfolio-1",
+        portfolio_name="Recovery",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol=order.trading_symbol,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        transaction=TransactionType.SELL,
+        qty=25,
+        avg_price=100,
+    )
+    broker.orders[order.id] = order
+    broker.positions["portfolio-1:1:NIFTY26AUG25000CE"] = position
+    broker._persist()
+
+    restored = SimulatorBroker()
+    assert restored.orders["order-1"].filled_qty == 25
+    assert restored.positions[
+        "portfolio-1:1:NIFTY26AUG25000CE"
+    ].trading_symbol == order.trading_symbol
+
+
+def test_orders_cancel_control_has_a_registered_backend_route():
+    from app.api.routes import router
+
+    routes = {
+        (route.path, method)
+        for route in router.routes
+        for method in getattr(route, "methods", set())
+    }
+    assert ("/orders/{order_id}/cancel", "POST") in routes
+
+
+def test_monitoring_modes_follow_dashboard_cadence():
+    from app.core.enums import MonitoringType
+    from app.engine.portfolio_engine import PortfolioEngine
+
+    engine = PortfolioEngine()
+    now = datetime(2026, 8, 11, 10, 0, 30)
+
+    assert engine._monitor_due("p", "rt", MonitoringType.REALTIME, 99, now)
+    assert not engine._monitor_due("p", "close", MonitoringType.MINUTE_CLOSE, 1, now)
+    assert not engine._monitor_due(
+        "p", "close", MonitoringType.MINUTE_CLOSE, 1, now.replace(second=59)
+    )
+    assert engine._monitor_due(
+        "p", "close", MonitoringType.MINUTE_CLOSE, 1, now + timedelta(minutes=1)
+    )
+
+    assert engine._monitor_due("p", "interval", MonitoringType.INTERVAL, 3, now)
+    assert not engine._monitor_due(
+        "p", "interval", MonitoringType.INTERVAL, 3, now + timedelta(minutes=2)
+    )
+    assert engine._monitor_due(
+        "p", "interval", MonitoringType.INTERVAL, 3, now + timedelta(minutes=3)
+    )
+
+
+def test_sim_pause_never_touches_active_live_feed(monkeypatch):
+    from app.api.routes import SimControl, sim_control
+    from app.brokers.runtime import runtime
+    from app.market.feed import market_data as simulator_market
+
+    previous_market = runtime.market
+    previous_paused = simulator_market.paused
+    fake_live = SimpleNamespace(paused=False)
+    try:
+        runtime.market = fake_live
+        simulator_market.paused = False
+        result = sim_control(SimControl(paused=True))
+        assert result["paused"] is True
+        assert simulator_market.paused is True
+        assert fake_live.paused is False
+    finally:
+        runtime.market = previous_market
+        simulator_market.paused = previous_paused
+
+
+def test_live_execution_requires_healthy_market_feed(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import routes
+    from app.brokers import runtime as runtime_module
+    from app.brokers.jainam_xts import jainam_client
+
+    settings = SimpleNamespace(
+        is_live=True,
+        live_confirm_phrase="I_UNDERSTAND_LIVE_ORDERS",
+    )
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(jainam_client, "interactive_logged_in", True)
+    monkeypatch.setattr(
+        runtime_module,
+        "broker_status",
+        lambda: {
+            "connection": {
+                "state": "DEGRADED",
+                "detail": "feed stale",
+            }
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        routes._require_live_ready("I_UNDERSTAND_LIVE_ORDERS")
+    assert exc.value.status_code == 409
+    assert "feed stale" in str(exc.value.detail)
+
+
+def test_all_dashboard_mutators_checkpoint_immediately(monkeypatch):
+    from app.core.enums import PortfolioExecutionMode, PortfolioStatus
+    from app.engine.portfolio_engine import PortfolioEngine
+    from app.models.schemas import PortfolioConfig, PortfolioRuntime
+
+    engine = PortfolioEngine()
+    config = PortfolioConfig(name="Immediate checkpoint", strategy_tag="DEFAULT")
+    runtime = PortfolioRuntime(config=config, status=PortfolioStatus.DISABLED)
+    engine.portfolios[config.id] = runtime
+
+    calls = []
+    monkeypatch.setattr(engine, "persist", lambda: calls.append(runtime.status))
+
+    engine.disable(config.id)
+    assert len(calls) == 1
+
+    runtime.config.entry.execution_mode = PortfolioExecutionMode.START_TIME
+    engine.enable(config.id)
+    assert len(calls) == 2
+
+    runtime.status = PortfolioStatus.DISABLED
+    engine.apply_predefined(config.id, "Short Straddle")
+    assert len(calls) == 3
+
+    engine.apply_tag_defaults_to_group("DEFAULT")
+    assert len(calls) == 4
+
+    current = engine.portfolios[config.id]
+    current.status = PortfolioStatus.MONITORING
+    engine.strategy_square_off("DEFAULT")
+    assert len(calls) == 5
+
+    current.status = PortfolioStatus.EXECUTING
+    engine.user_square_off("SIMULATOR")
+    assert len(calls) == 6
