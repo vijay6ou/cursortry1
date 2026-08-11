@@ -253,6 +253,79 @@ def broker_balance():
         raise HTTPException(503, f"Broker balance unavailable: {e}")
 
 
+@router.get("/broker/day-pnl")
+def broker_day_pnl():
+    """LIVE day PnL: positions/DayWise when present, else matched fill PnL from order book."""
+    settings = get_settings()
+    if not settings.is_live:
+        from app.brokers.simulator import broker as sim_broker
+
+        positions = sim_broker.list_positions()
+        net = round(sum(float(p.pnl or 0) for p in positions), 2)
+        return {
+            "mode": "SIM",
+            "net_pnl": net,
+            "unrealized_pnl": net,
+            "realized_pnl": 0.0,
+            "source": "simulator_positions",
+            "position_count": len(positions),
+        }
+    from app.brokers.jainam_xts import jainam_broker, jainam_client
+
+    if not jainam_client.interactive_logged_in:
+        raise HTTPException(400, "Login to Jainam first")
+    return {"mode": "LIVE", **jainam_broker.live_day_pnl()}
+
+
+@router.get("/system/version")
+def system_version():
+    """Deploy identity + recent deploy history for the dashboard header."""
+    from pathlib import Path
+    import json as _json
+    from datetime import datetime, timezone
+
+    root = Path(__file__).resolve().parents[2]  # backend/
+    app_root = root.parent  # options-trading/ or /opt/apex-fo
+    commit = None
+    commit_message = None
+    commit_path = app_root / "DEPLOY_COMMIT.txt"
+    if commit_path.exists():
+        lines = [ln.strip() for ln in commit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if lines:
+            first = lines[0]
+            commit = first.split("=", 1)[-1].strip() if "commit=" in first else first.split()[0]
+            if len(lines) > 1:
+                commit_message = lines[1]
+            elif " " in first and not first.startswith("commit="):
+                commit_message = first
+    history = []
+    hist_path = app_root / "DEPLOY_HISTORY.jsonl"
+    if hist_path.exists():
+        try:
+            for ln in hist_path.read_text(encoding="utf-8").splitlines()[-30:]:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    history.append(_json.loads(ln))
+                except Exception:
+                    history.append({"raw": ln})
+        except Exception:
+            pass
+    history = list(reversed(history))
+    latest = history[0] if history else None
+    return {
+        "ok": True,
+        "commit": commit,
+        "commit_message": commit_message,
+        "deployed_at": (latest or {}).get("deployed_at"),
+        "deployed_by": (latest or {}).get("deployed_by"),
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "trading_mode": get_settings().trading_mode,
+        "history": history[:20],
+    }
+
+
 @router.post("/broker/refresh-master")
 def refresh_master():
     from app.brokers.jainam_xts import JainamAPIError

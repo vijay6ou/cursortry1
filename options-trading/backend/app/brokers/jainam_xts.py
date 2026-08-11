@@ -1274,6 +1274,17 @@ class JainamBroker:
                     pass
             self._pos_cache = out
             self._pos_cache_at = now
+            # NetWise often drops flat day books — fall back to DayWise so realized PnL remains visible
+            if not out:
+                try:
+                    day_raw = self.client.get_positions("DayWise")
+                    day_out = self._parse_position_rows(day_raw, portfolio_id=portfolio_id)
+                    if day_out:
+                        out = day_out
+                        self._pos_cache = out
+                        self._pos_cache_at = now
+                except Exception as exc:
+                    logger.warning("DayWise positions fallback failed: %s", exc)
             if portfolio_id:
                 return [p for p in out if p.portfolio_id == portfolio_id]
             return list(out)
@@ -1283,6 +1294,210 @@ class JainamBroker:
         if portfolio_id:
             positions = [p for p in positions if p.portfolio_id == portfolio_id]
         return positions
+
+    def _parse_position_rows(self, raw, *, portfolio_id: str | None = None) -> list[Position]:
+        rows = []
+        if isinstance(raw, dict):
+            rows = raw.get("positionList") or raw.get("positions") or []
+            if not rows:
+                for v in raw.values():
+                    if isinstance(v, list):
+                        rows = v
+                        break
+        elif isinstance(raw, list):
+            rows = raw
+        out: list[Position] = []
+        for row in rows:
+            try:
+                qty = int(float(row.get("Quantity") or row.get("NetQuantity") or 0))
+            except Exception:
+                qty = 0
+            unreal = self._row_float(row, "UnrealizedMTM")
+            real = self._row_float(row, "RealizedMTM")
+            mtm = self._row_float(row, "MTM")
+            pnl = unreal + real
+            if pnl == 0.0 and mtm != 0.0:
+                pnl = mtm
+            if qty == 0 and abs(pnl) < 1e-9 and abs(real) < 1e-9:
+                continue
+            txn = TransactionType.BUY if qty >= 0 else TransactionType.SELL
+            if qty == 0:
+                buy_qty = self._row_float(row, "BuyQuantity", "BuyQty")
+                sell_qty = self._row_float(row, "SellQuantity", "SellQty")
+                if sell_qty > buy_qty:
+                    txn = TransactionType.SELL
+                else:
+                    txn = TransactionType.BUY
+            buy_avg = self._row_float(row, "BuyAveragePrice", "ActualBuyAveragePrice")
+            sell_avg = self._row_float(row, "SellAveragePrice", "ActualSellAveragePrice")
+            avg = buy_avg if (qty > 0 or txn == TransactionType.BUY) else sell_avg
+            if not avg:
+                avg = self._row_float(row, "AverageTradedPrice", "BEP")
+            tsym = str(row.get("TradingSymbol") or "")
+            opt = OptionType.CE if " CE" in f" {tsym}" or tsym.endswith("CE") else OptionType.PE
+            if " PE" in f" {tsym}" or tsym.endswith("PE"):
+                opt = OptionType.PE
+            elif " CE" in f" {tsym}" or tsym.endswith("CE"):
+                opt = OptionType.CE
+            seg = str(row.get("ExchangeSegment") or "NSEFO")
+            raw_iid = row.get("ExchangeInstrumentId") or row.get("ExchangeInstrumentID")
+            try:
+                iid = int(raw_iid) if raw_iid not in (None, "", 0, "0") else None
+            except Exception:
+                iid = None
+            if iid:
+                self.register_instrument(tsym, iid)
+            exch = Exchange.NSEFO if "NSE" in seg else Exchange.BSEFO
+            product = Product.MIS if row.get("ProductType") == "MIS" else Product.NRML
+            stable_id = f"{exch.value}:{iid or tsym}:{product.value}"
+            out.append(
+                Position(
+                    id=stable_id,
+                    portfolio_id=portfolio_id or "LIVE",
+                    portfolio_name=tsym,
+                    leg_id=0,
+                    exchange=exch,
+                    trading_symbol=tsym,
+                    option_type=opt,
+                    product=product,
+                    transaction=txn,
+                    qty=abs(qty),
+                    avg_price=avg,
+                    ltp=self._row_float(row, "LTP", "LastTradedPrice"),
+                    pnl=pnl,
+                    unrealized_pnl=unreal,
+                    realized_pnl=real,
+                    mtm=mtm,
+                    exchange_instrument_id=iid,
+                )
+            )
+        return out
+
+    def day_pnl_from_order_book(self) -> dict:
+        """Realized day PnL from COMPLETE fills when NetWise/RMS MTM is empty.
+
+        For each symbol, matched_qty = min(buy_qty, sell_qty) and
+        matched_pnl = (sell_avg - buy_avg) * matched_qty.
+        Remaining net qty is reported as open inventory (not marked here).
+        """
+        from collections import defaultdict
+
+        books: dict[str, dict] = defaultdict(
+            lambda: {
+                "buy_qty": 0.0,
+                "buy_val": 0.0,
+                "sell_qty": 0.0,
+                "sell_val": 0.0,
+                "orders": 0,
+            }
+        )
+        try:
+            orders = self.list_orders()
+        except Exception as exc:
+            logger.warning("day_pnl order book failed: %s", exc)
+            orders = []
+        complete = 0
+        for order in orders:
+            status = str(getattr(order.status, "value", order.status) or "").upper()
+            if status != "COMPLETE":
+                continue
+            qty = float(order.filled_qty or order.qty or 0)
+            px = float(order.avg_price or 0)
+            if qty <= 0:
+                continue
+            sym = order.trading_symbol or "?"
+            side = str(getattr(order.transaction, "value", order.transaction) or "").upper()
+            b = books[sym]
+            b["orders"] += 1
+            complete += 1
+            if side == "BUY":
+                b["buy_qty"] += qty
+                b["buy_val"] += qty * px
+            elif side == "SELL":
+                b["sell_qty"] += qty
+                b["sell_val"] += qty * px
+
+        realized = 0.0
+        open_notional = 0.0
+        symbols = []
+        for sym, b in books.items():
+            buy_avg = (b["buy_val"] / b["buy_qty"]) if b["buy_qty"] else 0.0
+            sell_avg = (b["sell_val"] / b["sell_qty"]) if b["sell_qty"] else 0.0
+            matched = min(b["buy_qty"], b["sell_qty"])
+            matched_pnl = (sell_avg - buy_avg) * matched if matched else 0.0
+            net_qty = b["buy_qty"] - b["sell_qty"]
+            realized += matched_pnl
+            if abs(net_qty) > 1e-9:
+                # leftover inventory cost (not MTM)
+                if net_qty > 0:
+                    open_notional += net_qty * buy_avg
+                else:
+                    open_notional += abs(net_qty) * sell_avg
+            symbols.append(
+                {
+                    "trading_symbol": sym,
+                    "buy_qty": b["buy_qty"],
+                    "sell_qty": b["sell_qty"],
+                    "net_qty": net_qty,
+                    "matched_qty": matched,
+                    "matched_pnl": round(matched_pnl, 2),
+                    "buy_avg": round(buy_avg, 4),
+                    "sell_avg": round(sell_avg, 4),
+                    "orders": b["orders"],
+                }
+            )
+        symbols.sort(key=lambda r: abs(r["matched_pnl"]), reverse=True)
+        return {
+            "source": "order_book_matched",
+            "realized_pnl": round(realized, 2),
+            "open_inventory_notional": round(open_notional, 2),
+            "complete_orders": complete,
+            "symbols": len(symbols),
+            "top": symbols[:30],
+        }
+
+    def live_day_pnl(self) -> dict:
+        """Best-effort LIVE day PnL: positions → DayWise → order-book matched fills."""
+        pos_pnl = 0.0
+        pos_u = 0.0
+        pos_r = 0.0
+        positions = self.list_positions(use_cache=False)
+        # If NetWise is empty (all flat), try DayWise which often still carries realized
+        if not positions:
+            try:
+                day_raw = self.client.get_positions("DayWise")
+                day_rows = self._parse_position_rows(day_raw)
+                if day_rows:
+                    positions = day_rows
+                    self._pos_cache = day_rows
+                    import time as _time
+
+                    self._pos_cache_at = _time.monotonic()
+            except Exception as exc:
+                logger.warning("DayWise positions failed: %s", exc)
+        for p in positions:
+            pos_pnl += float(p.pnl or 0)
+            pos_u += float(p.unrealized_pnl or 0)
+            pos_r += float(p.realized_pnl or 0)
+        book = self.day_pnl_from_order_book()
+        # Prefer broker position MTM when present; else matched fill PnL
+        if positions and abs(pos_pnl) > 1e-9:
+            net = round(pos_pnl, 2)
+            source = "positions"
+        elif abs(book.get("realized_pnl") or 0) > 1e-9:
+            net = float(book["realized_pnl"])
+            source = "order_book_matched"
+        else:
+            net = round(pos_pnl, 2)
+            source = "positions_empty"
+        return {
+            "net_pnl": net,
+            "unrealized_pnl": round(pos_u, 2),
+            "realized_pnl": round(pos_r, 2) if source == "positions" else book.get("realized_pnl"),
+            "source": source,
+            "position_count": len(positions),
+            "order_book": book,
+        }
 
     def has_open_position(self, portfolio_id: str, leg_id: int, trading_symbol: str) -> bool:
         key = f"{portfolio_id}:{leg_id}:{trading_symbol}"

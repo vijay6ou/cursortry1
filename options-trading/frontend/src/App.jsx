@@ -541,6 +541,8 @@ export default function App({ onLock }) {
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
   const [broker, setBroker] = useState(null);
+  const [dayPnl, setDayPnl] = useState(null);
+  const [deployInfo, setDeployInfo] = useState(null);
   const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
   const [workspaceSaveState, setWorkspaceSaveState] = useState("loading");
 
@@ -707,11 +709,31 @@ export default function App({ onLock }) {
       if (b?.is_live && b?.jainam?.interactive_logged_in) {
         const bal = await api.brokerBalance();
         setBalance(bal?.balance || null);
+        try {
+          setDayPnl(await api.brokerDayPnl());
+        } catch {
+          /* keep previous */
+        }
       }
     } catch {
       /* keep previous balance */
     }
   }, [broker]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const v = await api.systemVersion();
+        if (!cancelled) setDeployInfo(v);
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const refreshTags = useCallback(async () => {
     try {
@@ -1186,19 +1208,30 @@ export default function App({ onLock }) {
     [positions]
   );
   const balancePnl = useMemo(() => rmsNetPnl(balance), [balance]);
-  // Broker-terminal MTM = Σ position (unrealized live LTP + realized). RMS limits
-  // lag badly on Jainam, so only use them when there are no position rows at all.
-  const totalPnl =
-    broker?.is_live && positions.length === 0 && balancePnl != null
-      ? balancePnl
-      : positionsPnl;
+  const dayBookPnl = Number(dayPnl?.net_pnl);
+  // Priority: live position MTM → day-book matched fills → RMS (often stale/zero on Jainam)
+  const totalPnl = useMemo(() => {
+    if (positions.length > 0 && Number.isFinite(positionsPnl) && Math.abs(positionsPnl) > 1e-9) {
+      return positionsPnl;
+    }
+    if (Number.isFinite(dayBookPnl)) return dayBookPnl;
+    if (positions.length > 0) return positionsPnl;
+    if (balancePnl != null) return balancePnl;
+    return 0;
+  }, [positions.length, positionsPnl, dayBookPnl, balancePnl]);
   const unrealizedSum = useMemo(
-    () => positions.reduce((s, p) => s + (Number(p.unrealized_pnl) || 0), 0),
-    [positions]
+    () =>
+      positions.length
+        ? positions.reduce((s, p) => s + (Number(p.unrealized_pnl) || 0), 0)
+        : Number(dayPnl?.unrealized_pnl) || 0,
+    [positions, dayPnl]
   );
   const realizedSum = useMemo(
-    () => positions.reduce((s, p) => s + (Number(p.realized_pnl) || 0), 0),
-    [positions]
+    () =>
+      positions.length
+        ? positions.reduce((s, p) => s + (Number(p.realized_pnl) || 0), 0)
+        : Number(dayPnl?.realized_pnl) || Number(dayPnl?.net_pnl) || 0,
+    [positions, dayPnl]
   );
 
   // Record each live broker Net PnL / MTM reading (tick-by-tick, no averaging)
@@ -1430,10 +1463,23 @@ export default function App({ onLock }) {
         aria-live="polite"
       >
         <span>
-          <strong>{broker?.is_live ? "LIVE" : "SIMULATOR"}</strong>
+          <strong>{broker?.is_live ? "LIVE DESK" : "SIMULATOR DESK"}</strong>
           {broker?.is_live
             ? " · real money via Jainam — keep Feed LIVE before punching"
             : " · paper book — no broker orders"}
+        </span>
+        <span className="deploy-meta mono" title={(deployInfo?.history || []).map((h) => `${h.deployed_at || ""} ${h.commit || ""} ${h.message || ""}`).join("\n")}>
+          {deployInfo?.commit ? (
+            <>
+              build <strong>{deployInfo.commit}</strong>
+              {deployInfo.deployed_at
+                ? ` · ${new Date(deployInfo.deployed_at).toLocaleString("en-IN", { hour12: false })}`
+                : ""}
+              {deployInfo.history?.length ? ` · ${deployInfo.history.length} deploys` : ""}
+            </>
+          ) : (
+            "build …"
+          )}
         </span>
       </div>
       <header className="topbar">
@@ -1484,7 +1530,11 @@ export default function App({ onLock }) {
           </span>
           <span
             className={`pill tabular ${pnlClass(totalPnl)}`}
-            title={`Broker positions live MTM · U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)}${
+            title={`Net PnL source: ${
+              positions.length && Math.abs(positionsPnl) > 1e-9
+                ? "broker positions"
+                : dayPnl?.source || (balancePnl != null ? "RMS" : "none")
+            } · U ${fmt(unrealizedSum)} / R ${fmt(realizedSum)}${
               balancePnl != null ? ` · RMS ${fmt(balancePnl)}` : ""
             }`}
           >

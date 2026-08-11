@@ -412,3 +412,41 @@ def test_apply_history_complete_from_cumulative_qty():
     assert order.status == OrderStatus.COMPLETE
     assert order.filled_qty == 65
     assert order.avg_price == 12.5
+
+
+def test_day_pnl_from_order_book_matched_fills():
+    from app.brokers.jainam_xts import JainamBroker
+    from app.core.enums import (
+        Exchange,
+        OptionType,
+        OrderStatus,
+        OrderType,
+        Product,
+        TransactionType,
+    )
+    from app.models.schemas import Order
+
+    broker = JainamBroker()
+    orders = []
+    for side, qty, px in (("SELL", 65, 20.0), ("BUY", 65, 12.0)):
+        orders.append(
+            Order(
+                portfolio_id="LIVE",
+                portfolio_name="x",
+                leg_id=1,
+                exchange=Exchange.NSEFO,
+                trading_symbol="NIFTY TEST CE",
+                transaction=TransactionType.BUY if side == "BUY" else TransactionType.SELL,
+                option_type=OptionType.CE,
+                product=Product.NRML,
+                order_type=OrderType.MARKET,
+                qty=qty,
+                filled_qty=qty,
+                avg_price=px,
+                status=OrderStatus.COMPLETE,
+            )
+        )
+    broker.list_orders = lambda portfolio_id=None: orders
+    summary = broker.day_pnl_from_order_book()
+    assert summary["realized_pnl"] == 520.0  # (20-12)*65
+    assert summary["complete_orders"] == 2

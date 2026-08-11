@@ -229,6 +229,8 @@ export const api = {
   brokerStop: () => req("/api/broker/stop", { method: "POST" }),
   systemShutdown: () => req("/api/system/shutdown", { method: "POST" }),
   brokerBalance: () => req("/api/broker/balance"),
+  brokerDayPnl: () => req("/api/broker/day-pnl"),
+  systemVersion: () => req("/api/system/version"),
   refreshMaster: () => req("/api/broker/refresh-master", { method: "POST" }),
   brokerPing: (repair = true) =>
     req(`/api/broker/ping?repair=${repair ? "true" : "false"}`),
