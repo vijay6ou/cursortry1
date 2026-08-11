@@ -72,6 +72,12 @@ def set_trading_mode(req: ModeRequest):
             f"LIVE mode requires confirm='{settings.live_confirm_phrase}' — real money orders",
         )
     os.environ["TRADING_MODE"] = mode
+    try:
+        from app.storage.dashboard_store import save_state
+
+        save_state("trading_mode", {"mode": mode})
+    except Exception:
+        pass
     # Persist to .env — restarts/deploys must not silently fall back to SIM
     # (LIVE keys are in .env, so boot auto-relogins and the feed recovers).
     try:
@@ -419,7 +425,14 @@ def sim_control(req: SimControl):
         market_data.speed = max(0.1, min(req.speed, 20))
     if req.paused is not None:
         market_data.paused = req.paused
-    return {"speed": market_data.speed, "paused": market_data.paused}
+    state = {"speed": market_data.speed, "paused": market_data.paused}
+    try:
+        from app.storage.dashboard_store import save_state
+
+        save_state("simulator_feed", state)
+    except Exception:
+        pass
+    return state
 
 
 # --------------------------------------------------------------------------- strategies
@@ -491,6 +504,7 @@ def list_users():
 @router.post("/users")
 def upsert_user(user: UserAccount):
     engine.users[user.id] = user
+    engine.persist_users()
     return user
 
 
@@ -509,6 +523,7 @@ def list_portfolios():
 @router.get("/portfolios/_meta/storage")
 def portfolio_storage_info():
     from app.storage.portfolio_store import data_dir, portfolios_path
+    from app.storage.dashboard_store import storage_status
 
     path = portfolios_path()
     return {
@@ -516,6 +531,7 @@ def portfolio_storage_info():
         "portfolios_file": str(path),
         "exists": path.exists(),
         "count": len(engine.list_portfolios()),
+        "dashboard_memory": storage_status(),
     }
 
 
@@ -721,6 +737,55 @@ def pnl_today():
 
     day = now_ist().strftime("%Y-%m-%d")
     return {"date": day, "samples": load_pnl_ticks(day)}
+
+
+# --------------------------------------------------------------------------- durable dashboard memory
+@router.get("/dashboard/workspace")
+def dashboard_workspace():
+    """Cross-refresh/device builder and navigation state."""
+    from app.storage.dashboard_store import load_state
+
+    return load_state("dashboard_workspace", {}) or {}
+
+
+@router.put("/dashboard/workspace")
+def save_dashboard_workspace(body: dict):
+    """Persist non-secret UI state; trading truth remains server-owned."""
+    from app.storage.dashboard_store import save_state
+
+    if len(str(body)) > 1_000_000:
+        raise HTTPException(413, "Dashboard workspace is too large")
+    save_state("dashboard_workspace", body)
+    return {"ok": True}
+
+
+@router.get("/dashboard/history")
+def dashboard_history(
+    day: Optional[str] = None, limit: int = 1440, details: bool = True
+):
+    """Every-minute portfolios, component legs, orders, positions and PnL."""
+    from app.engine.market_clock import now_ist
+    from app.storage.dashboard_store import load_minute_snapshots
+
+    selected_day = day or now_ist().strftime("%Y-%m-%d")
+    try:
+        date.fromisoformat(selected_day)
+    except ValueError:
+        raise HTTPException(400, "day must be YYYY-MM-DD")
+    return {
+        "date": selected_day,
+        "snapshots": load_minute_snapshots(
+            selected_day, limit=limit, include_payload=details
+        ),
+    }
+
+
+@router.get("/dashboard/recovery")
+def dashboard_recovery():
+    """Persistence integrity and deployment-volume readiness."""
+    from app.storage.dashboard_store import storage_status
+
+    return storage_status()
 
 
 class ActivityEntry(BaseModel):
@@ -971,6 +1036,11 @@ def quick_trade(req: QuickTradeRequest):
         "lot_size": lot_size,
         "orders": results,
     }
+
+
+@router.post("/orders/{order_id}/cancel")
+def cancel_order(order_id: str):
+    """Cancel a pending/open broker order from the Orders tab."""
     o = broker.cancel_order(order_id)
     if not o:
         raise HTTPException(404, "Order not found")

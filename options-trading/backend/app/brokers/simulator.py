@@ -18,6 +18,58 @@ class SimulatorBroker:
         self.orders: dict[str, Order] = {}
         self.positions: dict[str, Position] = {}  # key: portfolio_id:leg_id:symbol
         self.slippage_bps: float = 2.0  # 0.02%
+        self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        """Restore the paper book so a process restart cannot erase trades."""
+        try:
+            from app.storage.dashboard_store import load_state
+
+            raw = load_state("simulator_broker", {}) or {}
+            self.orders = {
+                item["id"]: Order.model_validate(item)
+                for item in (raw.get("orders") or [])
+                if item.get("id")
+            }
+            restored_positions: dict[str, Position] = {}
+            for item in raw.get("positions") or []:
+                pos = Position.model_validate(item)
+                key = (
+                    item.get("_store_key")
+                    or f"{pos.portfolio_id}:{pos.leg_id}:{pos.trading_symbol}"
+                )
+                restored_positions[key] = pos
+            self.positions = restored_positions
+            self.slippage_bps = float(raw.get("slippage_bps", self.slippage_bps))
+        except Exception:
+            # A damaged optional paper book must not prevent the trading API booting.
+            self.orders = {}
+            self.positions = {}
+
+    def _persist(self) -> None:
+        try:
+            from app.storage.dashboard_store import save_state
+
+            save_state(
+                "simulator_broker",
+                {
+                    "version": 1,
+                    "slippage_bps": self.slippage_bps,
+                    "orders": [
+                        order.model_dump(mode="json") for order in self.orders.values()
+                    ],
+                    "positions": [
+                        {
+                            **position.model_dump(mode="json"),
+                            "_store_key": key,
+                        }
+                        for key, position in self.positions.items()
+                    ],
+                },
+            )
+        except Exception:
+            # Order handling must remain available if persistence is temporarily down.
+            pass
 
     def place_order(self, order: Order) -> Order:
         with self._lock:
@@ -34,6 +86,7 @@ class SimulatorBroker:
                     f"Qty {order.qty} not a multiple of lot size {lot} (freeze={freeze})"
                 )
                 self.orders[order.id] = order
+                self._persist()
                 return order
 
             # Simulator fills all slices in one shot (still validates lot/freeze rules)
@@ -47,6 +100,7 @@ class SimulatorBroker:
                 order.status = OrderStatus.REJECTED
                 order.message = "No market quote"
                 self.orders[order.id] = order
+                self._persist()
                 return order
 
             fill_price = self._fill_price(order, quote.ltp, quote.bid, quote.ask)
@@ -59,6 +113,7 @@ class SimulatorBroker:
                         order.status = OrderStatus.OPEN
                         order.message = "Limit pending"
                         self.orders[order.id] = order
+                        self._persist()
                         return order
                 if order.transaction == TransactionType.SELL and fill_price < order.price:
                     if quote.bid >= order.price * 0.99:
@@ -67,6 +122,7 @@ class SimulatorBroker:
                         order.status = OrderStatus.OPEN
                         order.message = "Limit pending"
                         self.orders[order.id] = order
+                        self._persist()
                         return order
 
             order.avg_price = round(fill_price, 2)
@@ -78,6 +134,7 @@ class SimulatorBroker:
                 order.message = "Filled (simulator)"
             self.orders[order.id] = order
             self._update_position(order)
+            self._persist()
             return order
 
     def _fill_price(self, order: Order, ltp: float, bid: float, ask: float) -> float:
@@ -144,6 +201,7 @@ class SimulatorBroker:
                 order.status = OrderStatus.CANCELLED
                 order.updated_at = datetime.utcnow()
                 order.message = "Cancelled"
+                self._persist()
             return order
 
     def modify_to_market(self, order_id: str) -> Optional[Order]:

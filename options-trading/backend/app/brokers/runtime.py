@@ -102,6 +102,18 @@ class Runtime:
                 live_market.stop()
             except Exception:
                 pass
+            try:
+                from app.storage.dashboard_store import load_state
+
+                feed_state = load_state("simulator_feed", {}) or {}
+                sim_feed_mod.market_data.speed = max(
+                    0.1, min(float(feed_state.get("speed", 1.0)), 20.0)
+                )
+                sim_feed_mod.market_data.paused = bool(
+                    feed_state.get("paused", False)
+                )
+            except Exception:
+                pass
             sim_feed_mod.market_data.start()
         self._started = True
 

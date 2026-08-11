@@ -165,6 +165,7 @@ class PortfolioEngine:
         self._book_sigs: dict[str, tuple] = {}
         self._sim_clock: Optional[datetime] = None  # None = use wall clock
         self._use_sim_clock = False
+        self._last_dashboard_minute: Optional[str] = None
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
@@ -217,8 +218,31 @@ class PortfolioEngine:
         except Exception as exc:
             logger.exception("Strategy tag persist failed: %s", exc)
 
+    def persist_users(self) -> None:
+        """Persist account/risk parameters edited from the dashboard."""
+        try:
+            from app.storage.dashboard_store import save_state
+
+            with self._lock:
+                users = [u.model_dump(mode="json") for u in self.users.values()]
+            save_state("users", {"version": 1, "users": users})
+        except Exception as exc:
+            logger.exception("User settings persist failed: %s", exc)
+
     def load_persisted(self) -> int:
         """Rehydrate portfolios + strategy tags from disk (as DISABLED — safe after restart)."""
+        try:
+            from app.storage.dashboard_store import load_state
+
+            raw_users = load_state("users", {}) or {}
+            for raw in raw_users.get("users") or []:
+                try:
+                    user = UserAccount.model_validate(raw)
+                    self.users[user.id] = user
+                except Exception as exc:
+                    logger.warning("Skip bad user snapshot: %s", exc)
+        except Exception as exc:
+            logger.exception("User settings load failed: %s", exc)
         try:
             from app.storage.portfolio_store import load_tags
 
@@ -391,6 +415,8 @@ class PortfolioEngine:
     def stop(self) -> None:
         self._running = False
         self.persist()
+        self.persist_users()
+        self._record_dashboard_snapshot(force=True)
         from app.brokers.runtime import runtime
 
         try:
@@ -1038,6 +1064,7 @@ class PortfolioEngine:
                     self._tick_user_limits()
                     self._tick_day_rollover()
                 self._record_pnl_tick()
+                self._record_dashboard_snapshot()
                 # Continuous memory: snapshot the live book every ~15s so a
                 # crash/deploy never loses fills, PnL baselines, or Tgt/SL state
                 if time.monotonic() - self._last_persist_mono > 15.0:
@@ -1046,6 +1073,44 @@ class PortfolioEngine:
             except Exception:
                 logger.exception("monitor loop error")
             time.sleep(0.35)
+
+    def _record_dashboard_snapshot(self, *, force: bool = False) -> None:
+        """Save all running parameters and complete books once per IST minute."""
+        captured = self.now()
+        minute_key = captured.strftime("%Y-%m-%dT%H:%M")
+        if not force and minute_key == self._last_dashboard_minute:
+            return
+        try:
+            orders = [o.model_dump(mode="json") for o in broker.list_orders()]
+            positions = [p.model_dump(mode="json") for p in broker.list_positions()]
+            with self._lock:
+                portfolios = [
+                    rt.model_dump(mode="json") for rt in self.portfolios.values()
+                ]
+                users = [u.model_dump(mode="json") for u in self.users.values()]
+                tags = [t.model_dump(mode="json") for t in self.strategies.values()]
+            from app.brokers.runtime import broker_status
+            from app.storage.dashboard_store import save_minute_snapshot
+
+            status = broker_status()
+            save_minute_snapshot(
+                captured,
+                {
+                    "version": 1,
+                    "captured_at": captured.isoformat(timespec="seconds"),
+                    "trading_mode": status.get("trading_mode", "SIM"),
+                    "broker": status,
+                    "portfolios": portfolios,
+                    "orders": orders,
+                    "positions": positions,
+                    "strategy_tags": tags,
+                    "users": users,
+                },
+            )
+            self._last_dashboard_minute = minute_key
+        except Exception as exc:
+            # Leave the key unchanged so the next monitor tick retries.
+            logger.warning("Dashboard minute snapshot failed: %s", exc)
 
     def _tick_day_rollover(self) -> None:
         """Once per new IST day: close expired contracts, complete emptied books.

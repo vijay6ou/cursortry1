@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +15,19 @@ if _env.exists():
 
         load_dotenv(_env, override=True)
     except ImportError:
+        pass
+
+# When deployment replaces the code/.env but keeps APEX_DATA_DIR, recover the
+# operator's last explicit mode choice. An actual environment variable remains
+# authoritative.
+if "TRADING_MODE" not in os.environ:
+    try:
+        from app.storage.dashboard_store import load_state
+
+        _saved_mode = (load_state("trading_mode", {}) or {}).get("mode")
+        if _saved_mode in ("SIM", "LIVE"):
+            os.environ["TRADING_MODE"] = _saved_mode
+    except Exception:
         pass
 
 from fastapi import FastAPI, Request

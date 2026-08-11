@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -44,6 +45,8 @@ def append_activity(day: str, entry: dict[str, Any]) -> dict[str, Any]:
         with _lock:
             with activity_path(day).open("a", encoding="utf-8") as f:
                 f.write(json.dumps(norm, default=str) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
     except Exception as exc:
         logger.error("Failed to append activity: %s", exc)
     return norm
@@ -60,6 +63,8 @@ def append_activity_many(day: str, entries: list[dict[str, Any]]) -> list[dict[s
                     norm = _normalize_entry(entry, day)
                     f.write(json.dumps(norm, default=str) + "\n")
                     out.append(norm)
+                f.flush()
+                os.fsync(f.fileno())
     except Exception as exc:
         logger.error("Failed to append activity batch: %s", exc)
     return out

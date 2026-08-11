@@ -183,6 +183,21 @@ export const api = {
   portfolioStorage: () => req("/api/portfolios/_meta/storage"),
   syncQty: (id) => req(`/api/portfolios/${id}/sync-qty`, { method: "POST" }),
   pnlToday: () => req("/api/pnl/today"),
+  dashboardWorkspace: () => req("/api/dashboard/workspace"),
+  saveDashboardWorkspace: (workspace) =>
+    req("/api/dashboard/workspace", {
+      method: "PUT",
+      body: JSON.stringify(workspace),
+    }),
+  dashboardHistory: (day, details = true, limit = 1440) => {
+    const q = new URLSearchParams({
+      details: details ? "true" : "false",
+      limit: String(limit),
+    });
+    if (day) q.set("day", day);
+    return req(`/api/dashboard/history?${q}`);
+  },
+  dashboardRecovery: () => req("/api/dashboard/recovery"),
   activityToday: (limit = 5000) =>
     req(`/api/activity/today?limit=${encodeURIComponent(limit)}`),
   postActivity: (entry) =>

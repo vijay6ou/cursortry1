@@ -40,69 +40,45 @@ def load_tags() -> list[dict[str, Any]]:
     path = tags_path()
     if not path.exists():
         return []
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if isinstance(raw, dict):
-            return list(raw.get("tags") or [])
-        if isinstance(raw, list):
-            return raw
-    except Exception as exc:
-        logger.error("Failed to load strategy tags from %s: %s", path, exc)
+    raw = _load_json_with_backup(path)
+    if isinstance(raw, dict):
+        return list(raw.get("tags") or [])
+    if isinstance(raw, list):
+        return raw
     return []
 
 
 def save_tags(tags: list[dict[str, Any]]) -> None:
     path = tags_path()
-    tmp = path.with_suffix(".tmp")
     payload = {"version": 1, "tags": tags}
     with _lock:
         try:
-            with tmp.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, default=str)
-            tmp.replace(path)
+            _atomic_json_write(path, payload)
         except Exception as exc:
             logger.error("Failed to persist strategy tags: %s", exc)
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
 
 
 def load_snapshots() -> list[dict[str, Any]]:
     path = portfolios_path()
     if not path.exists():
         return []
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if isinstance(raw, dict):
-            return list(raw.get("portfolios") or [])
-        if isinstance(raw, list):
-            return raw
-    except Exception as exc:
-        logger.error("Failed to load portfolios from %s: %s", path, exc)
+    raw = _load_json_with_backup(path)
+    if isinstance(raw, dict):
+        return list(raw.get("portfolios") or [])
+    if isinstance(raw, list):
+        return raw
     return []
 
 
 def save_snapshots(snapshots: list[dict[str, Any]]) -> None:
     path = portfolios_path()
-    tmp = path.with_suffix(".tmp")
     payload = {"version": 1, "portfolios": snapshots}
     with _lock:
         try:
-            with tmp.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, default=str)
-            tmp.replace(path)
+            _atomic_json_write(path, payload)
             logger.info("Persisted %s portfolios → %s", len(snapshots), path)
         except Exception as exc:
             logger.error("Failed to persist portfolios: %s", exc)
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
 
 
 def pnl_ticks_path(day: str) -> Path:
@@ -115,6 +91,8 @@ def append_pnl_tick(day: str, tick: dict[str, Any]) -> None:
         with _lock:
             with pnl_ticks_path(day).open("a", encoding="utf-8") as f:
                 f.write(json.dumps(tick, default=str) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
     except Exception as exc:
         logger.error("Failed to append pnl tick: %s", exc)
 
@@ -146,3 +124,52 @@ def runtime_to_snapshot(rt: Any) -> dict[str, Any]:
     entry premiums / filled qty / SL prices survive.
     """
     return {"version": 2, "runtime": rt.model_dump(mode="json")}
+
+
+def _atomic_json_write(path: Path, payload: Any) -> None:
+    """Write + fsync + atomic rename, retaining one known-good checkpoint."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    backup = path.with_suffix(path.suffix + ".bak")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            try:
+                backup.write_bytes(path.read_bytes())
+                with backup.open("rb") as f:
+                    os.fsync(f.fileno())
+            except Exception as exc:
+                logger.warning("Could not refresh backup %s: %s", backup, exc)
+        os.replace(tmp, path)
+        try:
+            fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _load_json_with_backup(path: Path) -> Any:
+    backup = path.with_suffix(path.suffix + ".bak")
+    for candidate in (path, backup):
+        if not candidate.exists():
+            continue
+        try:
+            with candidate.open("r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if candidate == backup:
+                logger.warning("Recovered %s from backup %s", path, backup)
+            return raw
+        except Exception as exc:
+            logger.error("Failed to load %s: %s", candidate, exc)
+    return None

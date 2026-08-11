@@ -523,6 +523,66 @@ export default function App({ onLock }) {
   const [busy, setBusy] = useState(false);
   const [simPaused, setSimPaused] = useState(false);
   const [broker, setBroker] = useState(null);
+  const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
+
+  // Server workspace is the deployment-safe copy. Local storage remains a fast
+  // offline fallback while the API boots.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [workspace, sim] = await Promise.all([
+          api.dashboardWorkspace(),
+          api.sim({}),
+        ]);
+        if (cancelled) return;
+        if (workspace?.draft && Array.isArray(workspace.draft.legs)) {
+          setConfig(workspace.draft);
+        }
+        if (workspace?.tab) setTab(workspace.tab);
+        if (workspace?.selected_id !== undefined) {
+          setSelectedId(workspace.selected_id || null);
+        }
+        if (workspace?.editor_tab) setEditorTab(workspace.editor_tab);
+        if (typeof workspace?.show_overrides === "boolean") {
+          setShowOverrides(workspace.show_overrides);
+        }
+        setSimPaused(Boolean(sim?.paused));
+      } catch {
+        // Keep the local fallback; normal API status handling covers outages.
+      } finally {
+        if (!cancelled) setWorkspaceHydrated(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!workspaceHydrated) return undefined;
+    const id = setTimeout(() => {
+      api
+        .saveDashboardWorkspace({
+          version: 1,
+          saved_at: new Date().toISOString(),
+          tab,
+          selected_id: selectedId,
+          editor_tab: editorTab,
+          show_overrides: showOverrides,
+          draft: config,
+        })
+        .catch(() => {});
+    }, 600);
+    return () => clearTimeout(id);
+  }, [
+    workspaceHydrated,
+    tab,
+    selectedId,
+    editorTab,
+    showOverrides,
+    config,
+  ]);
 
   const selected = useMemo(
     () => portfolios.find((p) => p.config.id === selectedId) || null,

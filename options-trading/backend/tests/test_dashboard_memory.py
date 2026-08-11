@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+
+def test_dashboard_state_and_minute_books_survive_reopen(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.storage.dashboard_store import (
+        load_minute_snapshots,
+        load_state,
+        save_minute_snapshot,
+        save_state,
+        storage_status,
+    )
+
+    save_state(
+        "dashboard_workspace",
+        {"tab": "running", "selected_id": "p-1", "draft": {"legs": [1, 2]}},
+    )
+    assert load_state("dashboard_workspace")["selected_id"] == "p-1"
+
+    captured = datetime(2026, 8, 11, 9, 31, 5)
+    first = {
+        "trading_mode": "SIM",
+        "portfolios": [{"config": {"id": "p-1"}, "legs": [{"filled_qty": 25}]}],
+        "orders": [{"id": "o-1", "filled_qty": 25}],
+        "positions": [{"id": "pos-1", "pnl": 125.5}],
+    }
+    save_minute_snapshot(captured, first)
+
+    # A later tick in the same minute replaces the minute with the most recent
+    # complete book rather than creating ambiguous duplicate points.
+    latest = {
+        **first,
+        "orders": [*first["orders"], {"id": "o-2", "filled_qty": 25}],
+        "positions": [{"id": "pos-1", "pnl": 150.0}],
+    }
+    save_minute_snapshot(captured.replace(second=58), latest)
+
+    rows = load_minute_snapshots("2026-08-11")
+    assert len(rows) == 1
+    assert rows[0]["minute"] == "09:31"
+    assert rows[0]["net_pnl"] == 150.0
+    assert rows[0]["order_count"] == 2
+    assert rows[0]["payload"]["portfolios"][0]["legs"][0]["filled_qty"] == 25
+    assert storage_status()["integrity"] == "ok"
+
+
+def test_atomic_portfolio_checkpoint_recovers_previous_good_file(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.storage.portfolio_store import (
+        load_snapshots,
+        portfolios_path,
+        save_snapshots,
+    )
+
+    save_snapshots([{"runtime": {"config": {"id": "first"}}}])
+    save_snapshots([{"runtime": {"config": {"id": "second"}}}])
+    portfolios_path().write_text("{truncated", encoding="utf-8")
+
+    recovered = load_snapshots()
+    assert recovered[0]["runtime"]["config"]["id"] == "first"
+
+
+def test_simulator_book_is_restored(tmp_path, monkeypatch):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+
+    from app.core.enums import (
+        Exchange,
+        OptionType,
+        OrderStatus,
+        OrderType,
+        Product,
+        TransactionType,
+    )
+    from app.models.schemas import Order, Position
+    from app.brokers.simulator import SimulatorBroker
+
+    broker = SimulatorBroker()
+    order = Order(
+        id="order-1",
+        portfolio_id="portfolio-1",
+        portfolio_name="Recovery",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol="NIFTY26AUG25000CE",
+        transaction=TransactionType.SELL,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        order_type=OrderType.MARKET,
+        qty=25,
+        filled_qty=25,
+        avg_price=100,
+        status=OrderStatus.COMPLETE,
+    )
+    position = Position(
+        portfolio_id="portfolio-1",
+        portfolio_name="Recovery",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol=order.trading_symbol,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        transaction=TransactionType.SELL,
+        qty=25,
+        avg_price=100,
+    )
+    broker.orders[order.id] = order
+    broker.positions["portfolio-1:1:NIFTY26AUG25000CE"] = position
+    broker._persist()
+
+    restored = SimulatorBroker()
+    assert restored.orders["order-1"].filled_qty == 25
+    assert restored.positions[
+        "portfolio-1:1:NIFTY26AUG25000CE"
+    ].trading_symbol == order.trading_symbol
+
+
+def test_orders_cancel_control_has_a_registered_backend_route():
+    from app.api.routes import router
+
+    routes = {
+        (route.path, method)
+        for route in router.routes
+        for method in getattr(route, "methods", set())
+    }
+    assert ("/orders/{order_id}/cancel", "POST") in routes
