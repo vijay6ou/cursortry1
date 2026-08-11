@@ -25,6 +25,7 @@ monitoring, and deployment storage.
 | LIVE execution uses one safety gate | Builder and Portfolios controls disable while the feed is unhealthy; backend execute/re-execute/adjust routes also reject non-LIVE feed state. |
 | Premium and strategy limits are real | Receive Premium derives from net credit instead of a nonexistent runtime field; Strategy Max Profit/Loss can now be edited, saved, and enforced. |
 | Manual Enable ambiguity removed | Manual portfolios show Execute only. Automatic portfolios show the accurately named Arm Auto Entry action. |
+| Every mutator checkpoints immediately | Enable/disable, apply strategy, apply tag defaults, strategy square-off, and user square-off persist before returning instead of relying on the 15-second loop. |
 
 ## Important deployment truth
 

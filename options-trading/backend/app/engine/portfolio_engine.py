@@ -723,6 +723,8 @@ class PortfolioEngine:
                     ],
                 )
                 updated.append(cfg.id)
+        if updated:
+            self.persist()
         return updated
 
     def clone_portfolio(
@@ -772,6 +774,7 @@ class PortfolioEngine:
             return self.execute(pid, manual=True)
         rt.status = PortfolioStatus.MONITORING
         self._note(rt, f"Monitoring for {cfg.entry.execution_mode.value}")
+        self.persist()
         return rt
 
     def disable(self, pid: str) -> PortfolioRuntime:
@@ -779,6 +782,7 @@ class PortfolioEngine:
         if rt.status == PortfolioStatus.ACTIVE:
             raise ValueError("Active portfolio — use square-off or mark completed")
         rt.status = PortfolioStatus.DISABLED
+        self.persist()
         return rt
 
     def execute(self, pid: str, manual: bool = False) -> PortfolioRuntime:
@@ -877,6 +881,8 @@ class PortfolioEngine:
                 ):
                     self._square_off_portfolio(rt, f"Strategy SqOff ({tag})")
                     done.append(rt.config.id)
+        if done:
+            self.persist()
         return done
 
     def user_square_off(self, user_id: str = "SIMULATOR") -> list[str]:
@@ -887,6 +893,8 @@ class PortfolioEngine:
                 if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
                     self._square_off_portfolio(rt, f"User SqOff ({user_id})")
                     done.append(rt.config.id)
+        if done:
+            self.persist()
         return done
 
     def part_entry_exit(self, portfolio_id: str, leg_id: Optional[int], value: str, action: str) -> PortfolioRuntime:
@@ -1045,6 +1053,7 @@ class PortfolioEngine:
             for leg in rt.config.legs
         ]
         self._refresh_values(rt)
+        self.persist()
         return rt
 
     # ------------------------------------------------------------------ monitor loop

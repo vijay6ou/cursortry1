@@ -206,3 +206,40 @@ def test_live_execution_requires_healthy_market_feed(monkeypatch):
         routes._require_live_ready("I_UNDERSTAND_LIVE_ORDERS")
     assert exc.value.status_code == 409
     assert "feed stale" in str(exc.value.detail)
+
+
+def test_all_dashboard_mutators_checkpoint_immediately(monkeypatch):
+    from app.core.enums import PortfolioExecutionMode, PortfolioStatus
+    from app.engine.portfolio_engine import PortfolioEngine
+    from app.models.schemas import PortfolioConfig, PortfolioRuntime
+
+    engine = PortfolioEngine()
+    config = PortfolioConfig(name="Immediate checkpoint", strategy_tag="DEFAULT")
+    runtime = PortfolioRuntime(config=config, status=PortfolioStatus.DISABLED)
+    engine.portfolios[config.id] = runtime
+
+    calls = []
+    monkeypatch.setattr(engine, "persist", lambda: calls.append(runtime.status))
+
+    engine.disable(config.id)
+    assert len(calls) == 1
+
+    runtime.config.entry.execution_mode = PortfolioExecutionMode.START_TIME
+    engine.enable(config.id)
+    assert len(calls) == 2
+
+    runtime.status = PortfolioStatus.DISABLED
+    engine.apply_predefined(config.id, "Short Straddle")
+    assert len(calls) == 3
+
+    engine.apply_tag_defaults_to_group("DEFAULT")
+    assert len(calls) == 4
+
+    current = engine.portfolios[config.id]
+    current.status = PortfolioStatus.MONITORING
+    engine.strategy_square_off("DEFAULT")
+    assert len(calls) == 5
+
+    current.status = PortfolioStatus.EXECUTING
+    engine.user_square_off("SIMULATOR")
+    assert len(calls) == 6
