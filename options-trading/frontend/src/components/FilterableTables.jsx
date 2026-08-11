@@ -16,7 +16,6 @@ export function PortfoliosPanel({
   connLive = false,
   busy = false,
   dirtyPortfolioId = null,
-  livePhrase = "I_UNDERSTAND_LIVE_ORDERS",
   loadPortfolio,
   refresh,
   api,
@@ -179,8 +178,8 @@ export function PortfoliosPanel({
                           act(
                             () =>
                               isLive
-                                ? api.executeLive(p._id, livePhrase)
-                                : api.execute(p._id, livePhrase),
+                                ? api.executeLive(p._id)
+                                : api.execute(p._id),
                             isLive ? `LIVE · ${p._name}` : `Executed · ${p._name}`,
                             {
                               kind: "execute",
@@ -210,7 +209,7 @@ export function PortfoliosPanel({
                         }
                         onClick={() =>
                           act(
-                            () => api.reexecute(p._id, isLive ? livePhrase : undefined),
+                            () => api.reexecute(p._id),
                             `Re-exec (fresh copy) · ${p._name}`,
                             {
                               kind: "execute",
@@ -285,7 +284,6 @@ export function PortfoliosPanel({
                         selectedId={p._id}
                         busy={busy}
                         isLive={isLive}
-                        livePhrase={livePhrase}
                         fmt={fmt}
                         pnlClass={pnlClass}
                         act={act}

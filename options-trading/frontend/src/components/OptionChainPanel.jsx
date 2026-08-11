@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 
-const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
-
 const COL_DEFS = [
   { key: "ltp", label: "LTP", defaultOn: true },
   { key: "bid", label: "Bid", defaultOn: true },
@@ -138,7 +136,6 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
         lots: Math.max(1, Number(l.lots) || 1),
         exchange_instrument_id: l.exchange_instrument_id || undefined,
       })),
-      confirm: isLive ? LIVE_PHRASE : undefined,
     };
     setBasket([]);
     api

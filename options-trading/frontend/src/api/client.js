@@ -144,13 +144,11 @@ export const api = {
     req(`/api/portfolios/${id}`, { method: "DELETE" }),
   enable: (id) => req(`/api/portfolios/${id}/enable`, { method: "POST" }),
   disable: (id) => req(`/api/portfolios/${id}/disable`, { method: "POST" }),
-  execute: (id, confirm) => {
-    const q = confirm ? `?confirm=${encodeURIComponent(confirm)}` : "";
-    return req(`/api/portfolios/${id}/execute${q}`, {
+  execute: (id) =>
+    req(`/api/portfolios/${id}/execute`, {
       method: "POST",
-      body: JSON.stringify(confirm ? { confirm } : {}),
-    });
-  },
+      body: JSON.stringify({}),
+    }),
   squareOff: (id) =>
     req(`/api/portfolios/${id}/squareoff`, { method: "POST" }),
   complete: (id) =>
@@ -163,21 +161,20 @@ export const api = {
     }),
   part: (body) =>
     req("/api/portfolios/part", { method: "POST", body: JSON.stringify(body) }),
-  reexecute: (id, confirm) =>
+  reexecute: (id) =>
     req(`/api/portfolios/${id}/reexecute`, {
       method: "POST",
-      body: JSON.stringify({ confirm }),
+      body: JSON.stringify({}),
     }),
-  addPortfolioLeg: (id, leg, enter = true, confirm) =>
+  addPortfolioLeg: (id, leg, enter = true) =>
     req(`/api/portfolios/${id}/legs`, {
       method: "POST",
-      body: JSON.stringify({ leg, enter, confirm }),
+      body: JSON.stringify({ leg, enter }),
     }),
-  deletePortfolioLeg: (id, legId, exitFirst = true, confirm) => {
+  deletePortfolioLeg: (id, legId, exitFirst = true) => {
     const q = new URLSearchParams({
       exit_first: exitFirst ? "true" : "false",
     });
-    if (confirm) q.set("confirm", confirm);
     return req(`/api/portfolios/${id}/legs/${legId}?${q}`, { method: "DELETE" });
   },
   portfolioStorage: () => req("/api/portfolios/_meta/storage"),
@@ -222,10 +219,10 @@ export const api = {
     req(`/api/positions${pid ? `?portfolio_id=${pid}` : ""}`),
   enums: () => req("/api/meta/enums"),
   brokerStatus: () => req("/api/broker/status"),
-  setMode: (mode, confirm) =>
+  setMode: (mode) =>
     req("/api/broker/mode", {
       method: "POST",
-      body: JSON.stringify({ mode, confirm }),
+      body: JSON.stringify({ mode }),
     }),
   brokerLogin: () => req("/api/broker/login", { method: "POST" }),
   brokerLogout: () => req("/api/broker/logout", { method: "POST" }),
@@ -238,9 +235,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  executeLive: (id, confirm) =>
+  executeLive: (id) =>
     req(`/api/portfolios/${id}/execute-live`, {
       method: "POST",
-      body: JSON.stringify({ confirm }),
+      body: JSON.stringify({}),
     }),
 };

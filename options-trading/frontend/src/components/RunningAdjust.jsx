@@ -33,7 +33,6 @@ export default function RunningAdjust({
   selectedId,
   busy,
   isLive,
-  livePhrase,
   fmt,
   pnlClass,
   act,
@@ -50,8 +49,6 @@ export default function RunningAdjust({
   const canReexec = ["SquaredOff", "Completed", "Failed", "Disabled", "Active", "Executing", "Monitoring"].includes(
     status
   );
-
-  const confirm = isLive ? livePhrase : undefined;
 
   const portfolioCtx = () => ({
     portfolio_id: selectedId,
@@ -117,7 +114,7 @@ export default function RunningAdjust({
       on_sl: "SqOff_Current_Portfolio",
     };
     act(
-      () => api.addPortfolioLeg(selectedId, leg, enterNow && running, confirm),
+      () => api.addPortfolioLeg(selectedId, leg, enterNow && running),
       `Added leg · ${leg.transaction} ${leg.option_type}`,
       {
         kind: "adjust",
@@ -156,7 +153,7 @@ export default function RunningAdjust({
             disabled={busy || !canReexec}
             onClick={() =>
               act(
-                () => api.reexecute(selectedId, confirm),
+                () => api.reexecute(selectedId),
                 isLive ? "LIVE re-execute (fresh copy)" : "Re-executed (fresh copy)",
                 {
                   kind: "execute",
@@ -378,7 +375,7 @@ export default function RunningAdjust({
                       title="Exit open qty then remove leg from portfolio"
                       onClick={() =>
                         act(
-                          () => api.deletePortfolioLeg(selectedId, id, true, confirm),
+                          () => api.deletePortfolioLeg(selectedId, id, true),
                           `Deleted leg ${id}`,
                           {
                             kind: "adjust",

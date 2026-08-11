@@ -187,7 +187,6 @@ def test_live_execution_requires_healthy_market_feed(monkeypatch):
 
     settings = SimpleNamespace(
         is_live=True,
-        live_confirm_phrase="I_UNDERSTAND_LIVE_ORDERS",
     )
     monkeypatch.setattr(routes, "get_settings", lambda: settings)
     monkeypatch.setattr(jainam_client, "interactive_logged_in", True)
@@ -203,7 +202,7 @@ def test_live_execution_requires_healthy_market_feed(monkeypatch):
     )
 
     with pytest.raises(HTTPException) as exc:
-        routes._require_live_ready("I_UNDERSTAND_LIVE_ORDERS")
+        routes._require_live_ready()
     assert exc.value.status_code == 409
     assert "feed stale" in str(exc.value.detail)
 

@@ -64,11 +64,6 @@ class Settings(BaseSettings):
     )
     jainam_timeout_seconds: float = Field(default=45.0, alias="JAINAM_TIMEOUT_SECONDS")
 
-    # Safety: require explicit confirmation string before LIVE execute
-    live_confirm_phrase: str = Field(
-        default="I_UNDERSTAND_LIVE_ORDERS", alias="LIVE_CONFIRM_PHRASE"
-    )
-
     # Dashboard gate — exactly 6 digits enables PIN protection (empty = open local)
     dashboard_pin: Optional[str] = Field(default=None, alias="DASHBOARD_PIN")
     dashboard_session_secret: Optional[str] = Field(

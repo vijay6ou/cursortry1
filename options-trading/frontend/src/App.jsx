@@ -11,7 +11,6 @@ import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/Filterable
 import HelpTip from "./components/HelpTip";
 import DashboardMemory from "./components/DashboardMemory";
 
-const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
 const ACTIVITY_KEY = "apex_fo_activity";
 const ACTIVITY_CAP = 5000;
@@ -1164,7 +1163,7 @@ export default function App({ onLock }) {
   const executePortfolio = (id, name = id) => {
     const live = !!broker?.is_live;
     return act(
-      () => (live ? api.executeLive(id, LIVE_PHRASE) : api.execute(id, LIVE_PHRASE)),
+      () => (live ? api.executeLive(id) : api.execute(id)),
       live ? `LIVE execute · ${name}` : `Executed · ${name}`,
       {
         kind: "execute",
@@ -1295,7 +1294,6 @@ export default function App({ onLock }) {
       roll_mode: extra.roll_mode || "closer_atm",
       steps: extra.steps || 1,
     };
-    if (broker?.is_live) body.confirm = LIVE_PHRASE;
     logEvent(
       "info",
       `→ ${action.toUpperCase()} ${value} · ${p.trading_symbol}`,
@@ -1492,7 +1490,7 @@ export default function App({ onLock }) {
               onClick={() =>
                 act(
                   async () => {
-                    await api.setMode("LIVE", LIVE_PHRASE);
+                    await api.setMode("LIVE");
                     const login = await api.brokerLogin();
                     const ex = await api.expiries(config.symbol || "NIFTY");
                     setExpiries(ex);
@@ -2455,7 +2453,6 @@ export default function App({ onLock }) {
                       selectedId={selectedId}
                       busy={busy}
                       isLive={!!broker?.is_live}
-                      livePhrase={LIVE_PHRASE}
                       fmt={fmt}
                       pnlClass={pnlClass}
                       act={act}
@@ -2486,7 +2483,6 @@ export default function App({ onLock }) {
           connLive={connState === "LIVE"}
           busy={busy}
           dirtyPortfolioId={hasUnsavedChanges ? selectedId : null}
-          livePhrase={LIVE_PHRASE}
           loadPortfolio={loadPortfolio}
           refresh={refresh}
           api={api}

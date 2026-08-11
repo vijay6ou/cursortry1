@@ -55,7 +55,6 @@ def broker_ping(repair: bool = True):
 
 class ModeRequest(BaseModel):
     mode: str  # SIM | LIVE
-    confirm: Optional[str] = None
 
 
 @router.post("/broker/mode")
@@ -65,12 +64,6 @@ def set_trading_mode(req: ModeRequest):
     mode = req.mode.upper().strip()
     if mode not in ("SIM", "LIVE"):
         raise HTTPException(400, "mode must be SIM or LIVE")
-    settings = get_settings()
-    if mode == "LIVE" and req.confirm != settings.live_confirm_phrase:
-        raise HTTPException(
-            400,
-            f"LIVE mode requires confirm='{settings.live_confirm_phrase}' — real money orders",
-        )
     os.environ["TRADING_MODE"] = mode
     try:
         from app.storage.dashboard_store import save_state
@@ -615,19 +608,14 @@ def disable_portfolio(pid: str):
         raise HTTPException(400, str(e))
 
 
-def _require_live_ready(phrase: Optional[str] = None) -> None:
-    """Gate LIVE order paths. Session already logged in ⇒ no re-confirm needed."""
+def _require_live_ready() -> None:
+    """Gate LIVE order paths on Jainam login + healthy market feed."""
     settings = get_settings()
     if not settings.is_live:
         return
     from app.brokers.jainam_xts import jainam_client
 
     if not jainam_client.interactive_logged_in:
-        if phrase != settings.live_confirm_phrase:
-            raise HTTPException(
-                400,
-                f"LIVE execute requires confirm query/body phrase '{settings.live_confirm_phrase}'",
-            )
         raise HTTPException(400, "Login to Jainam before LIVE execution")
     from app.brokers.runtime import broker_status as live_status
 
@@ -639,14 +627,10 @@ def _require_live_ready(phrase: Optional[str] = None) -> None:
 
 
 @router.post("/portfolios/{pid}/execute")
-def execute_portfolio(pid: str, confirm: Optional[str] = None):
+def execute_portfolio(pid: str):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready(confirm)
-        from app.brokers.jainam_xts import jainam_client
-
-        if not jainam_client.interactive_logged_in:
-            raise HTTPException(400, "Login to Jainam first (POST /api/broker/login)")
+        _require_live_ready()
     try:
         return engine.execute(pid, manual=True).model_dump(mode="json")
     except KeyError:
@@ -655,13 +639,9 @@ def execute_portfolio(pid: str, confirm: Optional[str] = None):
         raise HTTPException(400, str(e))
 
 
-class ExecuteBody(BaseModel):
-    confirm: Optional[str] = None
-
-
 @router.post("/portfolios/{pid}/execute-live")
-def execute_portfolio_live(pid: str, body: ExecuteBody = ExecuteBody()):
-    return execute_portfolio(pid, confirm=body.confirm)
+def execute_portfolio_live(pid: str):
+    return execute_portfolio(pid)
 
 
 @router.post("/portfolios/{pid}/squareoff")
@@ -710,15 +690,11 @@ def part_entry_exit(req: PartEntryExitRequest):
         raise HTTPException(400, str(e))
 
 
-class ReexecuteBody(BaseModel):
-    confirm: Optional[str] = None
-
-
 @router.post("/portfolios/{pid}/reexecute")
-def reexecute_portfolio(pid: str, body: ReexecuteBody = ReexecuteBody()):
+def reexecute_portfolio(pid: str):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready(body.confirm)
+        _require_live_ready()
     try:
         return engine.reexecute(pid).model_dump(mode="json")
     except KeyError:
@@ -891,14 +867,13 @@ def clear_activity_today():
 class AddLegBody(BaseModel):
     leg: dict
     enter: bool = True
-    confirm: Optional[str] = None
 
 
 @router.post("/portfolios/{pid}/legs")
 def add_portfolio_leg(pid: str, body: AddLegBody):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready(body.confirm)
+        _require_live_ready()
     try:
         from app.models.schemas import LegConfig
 
@@ -910,16 +885,11 @@ def add_portfolio_leg(pid: str, body: AddLegBody):
         raise HTTPException(400, str(e))
 
 
-class DeleteLegBody(BaseModel):
-    exit_first: bool = True
-    confirm: Optional[str] = None
-
-
 @router.delete("/portfolios/{pid}/legs/{leg_id}")
-def delete_portfolio_leg(pid: str, leg_id: int, exit_first: bool = True, confirm: Optional[str] = None):
+def delete_portfolio_leg(pid: str, leg_id: int, exit_first: bool = True):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready(confirm)
+        _require_live_ready()
     try:
         return engine.delete_leg_running(pid, leg_id, exit_first=exit_first).model_dump(
             mode="json"
@@ -965,14 +935,7 @@ def quick_trade(req: QuickTradeRequest):
         from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 
         if not jainam_client.interactive_logged_in:
-            phrase = settings.live_confirm_phrase
-            if req.confirm != phrase:
-                raise HTTPException(
-                    400,
-                    f"LIVE quick trade requires confirm='{phrase}'",
-                )
             raise HTTPException(400, "Not logged in to Jainam — Go LIVE + Login first")
-        # logged in → no re-confirm
 
         results = []
         for i, leg in enumerate(req.legs):
@@ -1175,12 +1138,6 @@ def position_action(req: PositionActionRequest):
         from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 
         if not jainam_client.interactive_logged_in:
-            phrase = settings.live_confirm_phrase
-            if req.confirm != phrase:
-                raise HTTPException(
-                    400,
-                    f"LIVE position actions require confirm='{phrase}'",
-                )
             raise HTTPException(400, "Login to Jainam first")
         try:
             if action == "roll":

@@ -50,7 +50,7 @@ Without Jainam keys (or when login fails with “Data Not found”), keep `TRADI
 ### LIVE flow in UI
 
 1. Put **SMPA-activated** Interactive + Market keys in `.env`, set `TRADING_MODE=LIVE`, restart backend
-2. Click **Go LIVE + Login** (requires confirm phrase)
+2. Click **Go LIVE + Login**
 3. Build/save portfolio → **Execute LIVE**
 4. Monitor Order Book / Positions from Jainam
 
@@ -58,14 +58,12 @@ HostLookup returns a quirky `connectionString` (e.g. `.../Nhostlookup`); the cli
 
 If Jainam rejects keys, the app stays usable with a simulator market feed and blocks live orders until login succeeds.
 
-Confirm phrase: `I_UNDERSTAND_LIVE_ORDERS`
-
 ### API
 
 - `GET  /api/broker/status`
-- `POST /api/broker/mode` `{ "mode":"LIVE", "confirm":"I_UNDERSTAND_LIVE_ORDERS" }`
+- `POST /api/broker/mode` `{ "mode":"LIVE" }`
 - `POST /api/broker/login`
-- `POST /api/portfolios/{id}/execute-live` `{ "confirm":"I_UNDERSTAND_LIVE_ORDERS" }`
+- `POST /api/portfolios/{id}/execute-live`
 
 ## Features
 

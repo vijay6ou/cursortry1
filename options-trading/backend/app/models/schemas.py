@@ -588,7 +588,6 @@ class PositionActionRequest(BaseModel):
     roll_mode: Optional[str] = "closer_atm"
     steps: int = 1  # strike steps toward/away from ATM (1..5)
     dry_run: bool = False  # preview only — no orders
-    confirm: Optional[str] = None  # required for LIVE
 
 
 class PortfolioCloneRequest(BaseModel):
@@ -616,7 +615,6 @@ class QuickTradeRequest(BaseModel):
     legs: list[QuickTradeLeg]
     lot_multiplier: int = 1  # multiplies each leg.lots
     product: str = "NRML"
-    confirm: Optional[str] = None  # required for LIVE
 
 
 class ApiResponse(BaseModel):
