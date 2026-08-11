@@ -63,6 +63,8 @@ If Jainam rejects keys, the app stays usable with a simulator market feed and bl
 - `GET  /api/broker/status`
 - `POST /api/broker/mode` `{ "mode":"LIVE" }`
 - `POST /api/broker/login`
+- `POST /api/broker/stop` — logout Jainam, stop live feed, return to SIM
+- `POST /api/system/shutdown` — halt API process (host may restart the service)
 - `POST /api/portfolios/{id}/execute-live`
 
 ## Features

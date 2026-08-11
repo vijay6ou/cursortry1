@@ -242,3 +242,46 @@ def test_all_dashboard_mutators_checkpoint_immediately(monkeypatch):
     current.status = PortfolioStatus.EXECUTING
     engine.user_square_off("SIMULATOR")
     assert len(calls) == 6
+
+
+def test_broker_stop_logs_out_and_returns_to_sim(monkeypatch, tmp_path):
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_MODE", "LIVE")
+
+    from app.api import routes
+    from app.brokers import runtime as runtime_module
+    from app.brokers.jainam_xts import jainam_client
+    from app.market import live_feed
+
+    calls = {"logout": 0, "stop": 0, "started": []}
+
+    monkeypatch.setattr(
+        jainam_client, "logout", lambda: calls.__setitem__("logout", calls["logout"] + 1)
+    )
+    monkeypatch.setattr(
+        live_feed.live_market,
+        "stop",
+        lambda: calls.__setitem__("stop", calls["stop"] + 1),
+    )
+    monkeypatch.setattr(
+        runtime_module.runtime,
+        "ensure_started",
+        lambda do_login=True: calls["started"].append(do_login),
+    )
+    monkeypatch.setattr(
+        routes,
+        "broker_status",
+        lambda: {
+            "trading_mode": "SIM",
+            "is_live": False,
+            "connection": {"state": "SIM"},
+        },
+    )
+
+    result = routes.broker_stop()
+    assert result["ok"] is True
+    assert result["trading_mode"] == "SIM"
+    assert result["disarmed"] is True
+    assert calls["logout"] == 1
+    assert calls["stop"] == 1
+    assert calls["started"] == [False]

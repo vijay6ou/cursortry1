@@ -57,13 +57,10 @@ class ModeRequest(BaseModel):
     mode: str  # SIM | LIVE
 
 
-@router.post("/broker/mode")
-def set_trading_mode(req: ModeRequest):
+def _persist_trading_mode(mode: str) -> None:
+    """Write TRADING_MODE to env, durable state, and .env (best-effort)."""
     import os
 
-    mode = req.mode.upper().strip()
-    if mode not in ("SIM", "LIVE"):
-        raise HTTPException(400, "mode must be SIM or LIVE")
     os.environ["TRADING_MODE"] = mode
     try:
         from app.storage.dashboard_store import save_state
@@ -71,8 +68,6 @@ def set_trading_mode(req: ModeRequest):
         save_state("trading_mode", {"mode": mode})
     except Exception:
         pass
-    # Persist to .env — restarts/deploys must not silently fall back to SIM
-    # (LIVE keys are in .env, so boot auto-relogins and the feed recovers).
     try:
         from pathlib import Path
 
@@ -85,6 +80,14 @@ def set_trading_mode(req: ModeRequest):
         env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+@router.post("/broker/mode")
+def set_trading_mode(req: ModeRequest):
+    mode = req.mode.upper().strip()
+    if mode not in ("SIM", "LIVE"):
+        raise HTTPException(400, "mode must be SIM or LIVE")
+    _persist_trading_mode(mode)
     reload_settings()
     from app.brokers.runtime import runtime
 
@@ -146,10 +149,84 @@ def broker_login():
 
 @router.post("/broker/logout")
 def broker_logout():
+    """Logout Jainam sessions and stop the live market feed (mode unchanged)."""
     from app.brokers.jainam_xts import jainam_client
+    from app.market.live_feed import live_market
 
+    try:
+        live_market.stop()
+    except Exception:
+        pass
     jainam_client.logout()
     return {"ok": True, "status": jainam_client.status()}
+
+
+@router.post("/broker/stop")
+def broker_stop():
+    """Fully disarm LIVE: stop feed, logout Jainam, switch to SIM and start paper feed."""
+    from app.brokers.jainam_xts import jainam_client
+    from app.brokers.runtime import runtime
+    from app.market.live_feed import live_market
+
+    try:
+        live_market.stop()
+    except Exception:
+        pass
+    try:
+        jainam_client.logout()
+    except Exception as exc:
+        logger = __import__("logging").getLogger("options.api")
+        logger.warning("Jainam logout during stop: %s", exc)
+
+    _persist_trading_mode("SIM")
+    reload_settings()
+    runtime.ensure_started(do_login=False)
+    status = broker_status()
+    try:
+        from app.engine.activity import record_event
+
+        record_event(
+            level="ok",
+            kind="mode",
+            text="Stopped LIVE — logged out Jainam, back to Simulator",
+            details={"mode": "SIM", "broker": status},
+        )
+    except Exception:
+        pass
+    return {"ok": True, "trading_mode": "SIM", "disarmed": True, **status}
+
+
+@router.post("/system/shutdown")
+def system_shutdown():
+    """Stop the API process after the response (systemd may restart the unit)."""
+    import os
+    import signal
+    import threading
+
+    from app.brokers.jainam_xts import jainam_client
+    from app.market.live_feed import live_market
+
+    try:
+        live_market.stop()
+    except Exception:
+        pass
+    try:
+        jainam_client.logout()
+    except Exception:
+        pass
+
+    def _halt() -> None:
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            os._exit(0)
+
+    threading.Timer(0.35, _halt).start()
+    return {
+        "ok": True,
+        "halting": True,
+        "note": "API process stopping; if systemd Restart= is set the service may come back",
+    }
 
 
 @router.get("/broker/balance")

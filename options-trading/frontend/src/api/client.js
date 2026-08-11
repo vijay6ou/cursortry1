@@ -226,6 +226,8 @@ export const api = {
     }),
   brokerLogin: () => req("/api/broker/login", { method: "POST" }),
   brokerLogout: () => req("/api/broker/logout", { method: "POST" }),
+  brokerStop: () => req("/api/broker/stop", { method: "POST" }),
+  systemShutdown: () => req("/api/system/shutdown", { method: "POST" }),
   brokerBalance: () => req("/api/broker/balance"),
   refreshMaster: () => req("/api/broker/refresh-master", { method: "POST" }),
   brokerPing: (repair = true) =>

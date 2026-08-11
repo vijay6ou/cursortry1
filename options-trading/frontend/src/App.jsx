@@ -1495,7 +1495,7 @@ export default function App({ onLock }) {
           </span>
           <HelpTip
             title="Lock dashboard"
-            how="Locks the screen behind the PIN gate. Session stays logged in with the broker — only the UI is locked."
+            how="Locks the desk behind the PIN gate and clears the dashboard session token. It does not logout Jainam or switch mode — use Stop LIVE for that."
           >
             <button className="btn" type="button" onClick={() => onLock?.()}>
               Lock
@@ -1533,20 +1533,73 @@ export default function App({ onLock }) {
               Go LIVE + Login
             </button>
           </HelpTip>
+          {broker?.is_live ? (
+            <HelpTip
+              title="Stop LIVE"
+              how="Stops the live market feed, logs out Jainam, and switches the desk back to Simulator. Open LIVE positions at the broker are not flattened — square those off first if needed."
+              steps={[
+                "Feed returns to SIM paper prices",
+                "Mode pill becomes SIM",
+                "Use Go LIVE + Login again when ready",
+              ]}
+            >
+              <button
+                className="btn btn-danger"
+                onClick={() =>
+                  act(
+                    async () => {
+                      const r = await api.brokerStop();
+                      const p = await api.brokerPing(false).catch(() => null);
+                      if (p) setConn(p);
+                      await refresh();
+                      return r;
+                    },
+                    "LIVE stopped — back on Simulator",
+                    { kind: "mode", details: { mode: "SIM", action: "stop" } }
+                  )
+                }
+              >
+                Stop LIVE
+              </button>
+            </HelpTip>
+          ) : (
+            <HelpTip
+              title="Use Simulator"
+              how="Paper-trading mode. Portfolios, chain punches and adjusts fill against the SIM book — no broker orders. Failures (schedule, gap, leg reject) still land in Activity with the reason."
+            >
+              <button
+                className="btn"
+                onClick={() =>
+                  act(() => api.setMode("SIM"), "Back to Simulator", {
+                    kind: "mode",
+                    details: { mode: "SIM" },
+                  })
+                }
+              >
+                Use Simulator
+              </button>
+            </HelpTip>
+          )}
           <HelpTip
-            title="Use Simulator"
-            how="Paper-trading mode. Portfolios, chain punches and adjusts fill against the SIM book — no broker orders. Failures (schedule, gap, leg reject) still land in Activity with the reason."
+            title="Halt API"
+            how="Stops the backend process after logout. If the host service has Restart enabled, it may come back automatically — use Stop LIVE for a soft disarm instead."
           >
             <button
-              className="btn"
+              className="btn btn-danger"
+              type="button"
               onClick={() =>
-                act(() => api.setMode("SIM"), "Back to Simulator", {
-                  kind: "mode",
-                  details: { mode: "SIM" },
-                })
+                act(
+                  async () => {
+                    const r = await api.systemShutdown();
+                    setTimeout(() => onLock?.(), 500);
+                    return r;
+                  },
+                  "API halt requested",
+                  { kind: "system", details: { action: "shutdown" } }
+                )
               }
             >
-              Use Simulator
+              Halt API
             </button>
           </HelpTip>
           {!broker?.is_live && (
