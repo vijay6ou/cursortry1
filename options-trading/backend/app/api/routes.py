@@ -761,7 +761,10 @@ def save_dashboard_workspace(body: dict):
 
 @router.get("/dashboard/history")
 def dashboard_history(
-    day: Optional[str] = None, limit: int = 1440, details: bool = True
+    day: Optional[str] = None,
+    minute: Optional[str] = None,
+    limit: int = 1440,
+    details: bool = True,
 ):
     """Every-minute portfolios, component legs, orders, positions and PnL."""
     from app.engine.market_clock import now_ist
@@ -772,10 +775,20 @@ def dashboard_history(
         date.fromisoformat(selected_day)
     except ValueError:
         raise HTTPException(400, "day must be YYYY-MM-DD")
+    if minute:
+        try:
+            hour, minute_part = (int(x) for x in minute.split(":", 1))
+            if not (0 <= hour <= 23 and 0 <= minute_part <= 59):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "minute must be HH:MM")
     return {
         "date": selected_day,
         "snapshots": load_minute_snapshots(
-            selected_day, limit=limit, include_payload=details
+            selected_day,
+            limit=limit,
+            include_payload=details,
+            minute=minute,
         ),
     }
 

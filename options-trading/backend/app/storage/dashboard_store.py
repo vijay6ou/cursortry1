@@ -12,7 +12,7 @@ import logging
 import os
 import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +67,7 @@ def _connect() -> sqlite3.Connection:
 
 def save_state(key: str, value: Any) -> None:
     payload = json.dumps(value, separators=(",", ":"), default=str)
-    now = datetime.utcnow().isoformat(timespec="milliseconds") + "Z"
+    now = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     with _lock, _connect() as conn:
         conn.execute(
             """
@@ -136,7 +136,11 @@ def save_minute_snapshot(captured_at: datetime, payload: dict[str, Any]) -> None
 
 
 def load_minute_snapshots(
-    day: str, *, limit: int = 1440, include_payload: bool = True
+    day: str,
+    *,
+    limit: int = 1440,
+    include_payload: bool = True,
+    minute: str | None = None,
 ) -> list[dict[str, Any]]:
     columns = (
         "day, minute, captured_at, mode, net_pnl, portfolio_count, "
@@ -146,11 +150,18 @@ def load_minute_snapshots(
         columns += ", payload_json"
     lim = max(1, min(int(limit), 10080))
     with _lock, _connect() as conn:
-        rows = conn.execute(
-            f"SELECT {columns} FROM minute_snapshots WHERE day = ? "
-            "ORDER BY minute ASC LIMIT ?",
-            (day, lim),
-        ).fetchall()
+        if minute:
+            rows = conn.execute(
+                f"SELECT {columns} FROM minute_snapshots "
+                "WHERE day = ? AND minute = ? LIMIT 1",
+                (day, minute),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {columns} FROM minute_snapshots WHERE day = ? "
+                "ORDER BY minute ASC LIMIT ?",
+                (day, lim),
+            ).fetchall()
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)

@@ -189,12 +189,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(workspace),
     }),
-  dashboardHistory: (day, details = true, limit = 1440) => {
+  dashboardHistory: (day, details = true, limit = 1440, minute) => {
     const q = new URLSearchParams({
       details: details ? "true" : "false",
       limit: String(limit),
     });
     if (day) q.set("day", day);
+    if (minute) q.set("minute", minute);
     return req(`/api/dashboard/history?${q}`);
   },
   dashboardRecovery: () => req("/api/dashboard/recovery"),

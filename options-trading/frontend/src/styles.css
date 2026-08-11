@@ -1795,6 +1795,58 @@ tr.adjust-row > td {
   color: var(--muted);
 }
 
+.memory-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.memory-path {
+  overflow-wrap: anywhere;
+  font-size: 0.78rem;
+}
+
+.memory-date {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.memory-date input {
+  width: auto;
+}
+
+.memory-book {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.memory-book-head,
+.memory-legs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.memory-book-head {
+  margin-bottom: 8px;
+}
+
+.memory-legs .pill {
+  font-size: 0.78rem;
+}
+
+@media (max-width: 760px) {
+  .memory-metrics {
+    grid-template-columns: repeat(2, minmax(130px, 1fr));
+  }
+}
+
 @media (max-width: 520px) {
   .pin-boxes {
     gap: 7px;

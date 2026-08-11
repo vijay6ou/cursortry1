@@ -9,6 +9,7 @@ import NetPnlChart, { inPnlSession, nowIstParts, recordPnlSample } from "./compo
 import RunningAdjust from "./components/RunningAdjust";
 import { OrdersPanel, PortfoliosPanel, TagsPanel } from "./components/FilterableTables";
 import HelpTip from "./components/HelpTip";
+import DashboardMemory from "./components/DashboardMemory";
 
 const LIVE_PHRASE = "I_UNDERSTAND_LIVE_ORDERS";
 const PNL_SAMPLES_KEY = "apex_fo_pnl_samples";
@@ -1585,6 +1586,7 @@ export default function App({ onLock }) {
           ["strategies", "Strategy Tags"],
           ["chain", "Option Chain"],
           ["activity", "Activity"],
+          ["memory", "Memory"],
         ].map(([id, label]) => (
           <button
             key={id}
@@ -2568,6 +2570,8 @@ export default function App({ onLock }) {
           />
         </div>
       )}
+
+      {tab === "memory" && <DashboardMemory api={api} fmt={fmt} />}
     </div>
   );
 }
