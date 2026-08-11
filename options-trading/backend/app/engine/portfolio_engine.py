@@ -1226,13 +1226,19 @@ class PortfolioEngine:
         while self._running:
             try:
                 with self._lock:
-                    for rt in list(self.portfolios.values()):
+                    portfolio_ids = [rt.config.id for rt in self.portfolios.values()]
+                for pid in portfolio_ids:
+                    with self._lock:
+                        rt = self.portfolios.get(pid)
+                        if not rt:
+                            continue
                         try:
                             self._tick_portfolio(rt)
                             self._watch_book_changes(rt)
                         except Exception as exc:
-                            logger.exception("tick error %s: %s", rt.config.id, exc)
+                            logger.exception("tick error %s: %s", pid, exc)
                             self._note(rt, f"Error: {exc}", level="err")
+                with self._lock:
                     self._tick_strategy_limits()
                     self._tick_user_limits()
                     self._tick_day_rollover()
@@ -1772,14 +1778,26 @@ class PortfolioEngine:
             )
             filled = broker.place_order(order)
             leg.order_ids.append(filled.id)
-            if filled.status.value != "COMPLETE":
-                leg.notes.append(f"Order {filled.status}: {filled.message}")
-                if filled.status.value == "REJECTED":
-                    leg.status = LegStatus.REJECTED
-                    return False
+            status = getattr(filled.status, "value", str(filled.status))
+            if status == "COMPLETE" or (
+                status == "PARTIAL" and (filled.filled_qty or 0) > 0
+            ):
+                got = int(filled.filled_qty or 0)
+                if got <= 0 and status == "COMPLETE":
+                    got = int(filled.qty or slice_qty)
+                filled_total += got
+                avg_sum += (filled.avg_price or 0) * got
+                if status == "PARTIAL" and got < slice_qty:
+                    leg.notes.append(
+                        f"Partial fill {got}/{slice_qty}: {filled.message or status}"
+                    )
                 continue
-            filled_total += filled.filled_qty
-            avg_sum += (filled.avg_price or 0) * filled.filled_qty
+            leg.notes.append(f"Order {status}: {filled.message}")
+            if status == "REJECTED":
+                leg.status = LegStatus.REJECTED
+                return False
+            # OPEN/pending after poll window — do not invent a fill
+            continue
 
         if filled_total <= 0:
             leg.status = LegStatus.REJECTED

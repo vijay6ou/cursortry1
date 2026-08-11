@@ -879,12 +879,33 @@ class JainamBroker:
             self.invalidate_positions_cache()
             return order
 
-        # Poll briefly for fill (portfolio engine path)
-        try:
-            hist = self.client.get_order_history(order.id)
-            self._apply_history(order, hist)
-        except Exception as exc:
-            logger.warning("Order history poll failed: %s", exc)
+        # Poll for fill — market orders can sit OPEN briefly before COMPLETE
+        deadline = time.monotonic() + 4.0
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                hist = self.client.get_order_history(order.id)
+                self._apply_history(order, hist)
+                last_err = None
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Order history poll failed: %s", exc)
+            if order.status in (
+                OrderStatus.COMPLETE,
+                OrderStatus.REJECTED,
+                OrderStatus.CANCELLED,
+            ):
+                break
+            if (
+                order.status == OrderStatus.PARTIAL
+                and order.filled_qty
+                and order.filled_qty >= order.qty
+            ):
+                order.status = OrderStatus.COMPLETE
+                break
+            time.sleep(0.25)
+        if last_err and order.status == OrderStatus.OPEN:
+            order.message = (order.message or "") + f" | history poll: {last_err}"
 
         if order.status == OrderStatus.COMPLETE:
             with self._lock:
@@ -907,33 +928,36 @@ class JainamBroker:
             or last.get("orderStatus")
             or ""
         ).upper()
-        filled = int(
-            last.get("OrderAverageTradedPrice")
-            and last.get("CumulativeQuantity")
-            or last.get("OrderQuantity")
+        avg = float(last.get("OrderAverageTradedPrice") or last.get("AveragePrice") or 0)
+        qty = int(last.get("OrderQuantity") or order.qty or 0)
+        cum = int(
+            last.get("CumulativeQuantity")
+            or last.get("FilledShares")
+            or last.get("FilledQuantity")
             or 0
         )
-        avg = float(last.get("OrderAverageTradedPrice") or 0)
-        qty = int(last.get("OrderQuantity") or order.qty)
-        cum = int(last.get("CumulativeQuantity") or last.get("FilledShares") or 0)
         if "REJECT" in status:
             order.status = OrderStatus.REJECTED
-            order.message = last.get("CancelRejectReason") or status
+            order.message = last.get("CancelRejectReason") or last.get("RejectReason") or status
         elif "CANCEL" in status:
             order.status = OrderStatus.CANCELLED
         elif "COMPLETE" in status or "FILLED" in status:
             order.status = OrderStatus.COMPLETE
             order.filled_qty = cum or qty
-            order.avg_price = avg or order.price
+            order.avg_price = avg or order.price or 0
         elif "PARTIAL" in status:
             order.status = OrderStatus.PARTIAL
             order.filled_qty = cum
             order.avg_price = avg
+            if cum >= qty > 0:
+                order.status = OrderStatus.COMPLETE
         else:
             order.status = OrderStatus.OPEN
             if cum > 0:
                 order.filled_qty = cum
                 order.avg_price = avg
+                if cum >= qty > 0:
+                    order.status = OrderStatus.COMPLETE
 
     def _pos_key(self, order: Order) -> str:
         return f"{order.portfolio_id}:{order.leg_id}:{order.trading_symbol}"

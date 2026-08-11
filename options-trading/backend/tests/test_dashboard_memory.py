@@ -380,3 +380,35 @@ def test_user_sqoff_rejected_in_live(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         routes.user_sqoff("SIMULATOR")
     assert exc.value.status_code == 400
+
+
+def test_apply_history_complete_from_cumulative_qty():
+    from app.brokers.jainam_xts import JainamBroker
+    from app.core.enums import Exchange, OptionType, OrderStatus, OrderType, Product, TransactionType
+    from app.models.schemas import Order
+
+    broker = JainamBroker()
+    order = Order(
+        portfolio_id="p",
+        portfolio_name="p",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol="NIFTY25AUG24000CE",
+        transaction=TransactionType.BUY,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        order_type=OrderType.MARKET,
+        qty=65,
+    )
+    hist = [
+        {
+            "OrderStatus": "Filled",
+            "CumulativeQuantity": 65,
+            "OrderQuantity": 65,
+            "OrderAverageTradedPrice": 12.5,
+        }
+    ]
+    broker._apply_history(order, hist)
+    assert order.status == OrderStatus.COMPLETE
+    assert order.filled_qty == 65
+    assert order.avg_price == 12.5
