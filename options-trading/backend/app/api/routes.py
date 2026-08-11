@@ -87,6 +87,14 @@ def set_trading_mode(req: ModeRequest):
     mode = req.mode.upper().strip()
     if mode not in ("SIM", "LIVE"):
         raise HTTPException(400, "mode must be SIM or LIVE")
+    if mode == "LIVE":
+        from app.api import auth as auth_api
+
+        if not auth_api.auth_required():
+            raise HTTPException(
+                400,
+                "Set a 6-digit DASHBOARD_PIN before switching to LIVE",
+            )
     _persist_trading_mode(mode)
     reload_settings()
     from app.brokers.runtime import runtime
@@ -552,6 +560,9 @@ def delete_strategy_tag(tag: str):
 
 @router.post("/strategies/{tag}/squareoff")
 def strategy_sqoff(tag: str):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
     done = engine.strategy_square_off(tag)
     return ApiResponse(message=f"Squared off {len(done)} portfolios", data=done)
 
@@ -584,6 +595,13 @@ def upsert_user(user: UserAccount):
 
 @router.post("/users/{user_id}/squareoff")
 def user_sqoff(user_id: str):
+    settings = get_settings()
+    if settings.is_live:
+        # User SqOff is a SIM-book emergency flatten — refuse in LIVE to avoid false safety
+        raise HTTPException(
+            400,
+            "User SqOff targets the SIMULATOR book only — use portfolio/strategy SqOff or Stop LIVE in LIVE mode",
+        )
     done = engine.user_square_off(user_id)
     return ApiResponse(message=f"User sqoff {len(done)} portfolios", data=done)
 
@@ -723,6 +741,9 @@ def execute_portfolio_live(pid: str):
 
 @router.post("/portfolios/{pid}/squareoff")
 def squareoff_portfolio(pid: str):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
     try:
         return engine.square_off(pid).model_dump(mode="json")
     except KeyError:
@@ -735,6 +756,32 @@ def complete_portfolio(pid: str):
         return engine.mark_completed(pid).model_dump(mode="json")
     except KeyError:
         raise HTTPException(404, "Not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/portfolios/{pid}/resume-recovery")
+def resume_recovery(pid: str):
+    """Operator resumes auto-monitoring after RecoveryRequired review."""
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
+    try:
+        return engine.resume_after_recovery(pid).model_dump(mode="json")
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/broker/reconcile")
+def broker_reconcile():
+    """Re-run LIVE engine↔Jainam NetWise reconcile and park mismatches."""
+    settings = get_settings()
+    if not settings.is_live:
+        return {"ok": True, "skipped": "not_live"}
+    _require_live_ready()
+    return engine.reconcile_live_books()
 
 
 @router.post("/portfolios/{pid}/reset")
@@ -759,6 +806,9 @@ def apply_strategy(pid: str, req: ApplyStrategyRequest):
 
 @router.post("/portfolios/part")
 def part_entry_exit(req: PartEntryExitRequest):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
     try:
         return engine.part_entry_exit(
             req.portfolio_id, req.leg_id, req.value, req.action
@@ -1011,8 +1061,7 @@ def quick_trade(req: QuickTradeRequest):
     if settings.is_live:
         from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
 
-        if not jainam_client.interactive_logged_in:
-            raise HTTPException(400, "Not logged in to Jainam — Go LIVE + Login first")
+        _require_live_ready()
 
         results = []
         for i, leg in enumerate(req.legs):
@@ -1104,6 +1153,9 @@ def quick_trade(req: QuickTradeRequest):
 @router.post("/orders/{order_id}/cancel")
 def cancel_order(order_id: str):
     """Cancel a pending/open broker order from the Orders tab."""
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
     o = broker.cancel_order(order_id)
     if not o:
         raise HTTPException(404, "Order not found")
@@ -1112,6 +1164,9 @@ def cancel_order(order_id: str):
 
 @router.post("/orders/{order_id}/market")
 def order_to_market(order_id: str):
+    settings = get_settings()
+    if settings.is_live:
+        _require_live_ready()
     o = broker.modify_to_market(order_id)
     if not o:
         raise HTTPException(404, "Order not found")
@@ -1212,10 +1267,9 @@ def position_action(req: PositionActionRequest):
 
     # LIVE path
     if settings.is_live:
-        from app.brokers.jainam_xts import JainamAPIError, jainam_broker, jainam_client
+        from app.brokers.jainam_xts import JainamAPIError, jainam_broker
 
-        if not jainam_client.interactive_logged_in:
-            raise HTTPException(400, "Login to Jainam first")
+        _require_live_ready()
         try:
             if action == "roll":
                 return jainam_broker.roll_live_position(

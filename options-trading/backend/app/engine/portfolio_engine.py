@@ -195,8 +195,153 @@ class PortfolioEngine:
         from app.brokers.runtime import runtime
 
         runtime.ensure_started()
+        try:
+            self.reconcile_live_books()
+        except Exception as exc:
+            logger.exception("LIVE book reconcile failed: %s", exc)
         self._thread = threading.Thread(target=self._monitor_loop, daemon=True, name="engine")
         self._thread.start()
+
+    def reconcile_live_books(self) -> dict:
+        """Compare restored OPEN legs to Jainam NetWise; park mismatches as RecoveryRequired.
+
+        Auto tgt/SL/exits stay paused until the operator resumes after review.
+        Manual SqOff still works on RecoveryRequired books.
+        """
+        from app.core.settings import get_settings
+
+        settings = get_settings()
+        if not settings.is_live:
+            return {"ok": True, "skipped": "not_live", "parked": []}
+
+        from app.brokers.jainam_xts import jainam_broker, jainam_client
+
+        parked: list[str] = []
+        with self._lock:
+            open_books = [
+                rt
+                for rt in self.portfolios.values()
+                if rt.status
+                in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                    PortfolioStatus.WAITING_REENTRY,
+                    PortfolioStatus.RECOVERY_REQUIRED,
+                )
+                and any(l.status in self._OPENISH for l in rt.legs)
+            ]
+            if not open_books:
+                return {"ok": True, "parked": [], "checked": 0}
+
+            if not jainam_client.interactive_logged_in:
+                for rt in open_books:
+                    if rt.status != PortfolioStatus.RECOVERY_REQUIRED:
+                        rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                        self._note(
+                            rt,
+                            "LIVE restart: Jainam not logged in — auto exits paused (RecoveryRequired)",
+                            level="warn",
+                        )
+                    parked.append(rt.config.id)
+                if parked:
+                    self.persist()
+                return {
+                    "ok": False,
+                    "reason": "not_logged_in",
+                    "parked": parked,
+                    "checked": len(open_books),
+                }
+
+            try:
+                broker_positions = jainam_broker.list_positions(use_cache=False) or []
+            except Exception as exc:
+                for rt in open_books:
+                    rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                    self._note(
+                        rt,
+                        f"LIVE restart: position fetch failed ({exc}) — auto exits paused",
+                        level="warn",
+                    )
+                    parked.append(rt.config.id)
+                if parked:
+                    self.persist()
+                return {
+                    "ok": False,
+                    "reason": "position_fetch_failed",
+                    "parked": parked,
+                    "checked": len(open_books),
+                    "error": str(exc),
+                }
+
+            broker_by_sym: dict[str, int] = {}
+            for pos in broker_positions:
+                sym = (getattr(pos, "trading_symbol", None) or "").strip()
+                if not sym:
+                    continue
+                qty = abs(int(getattr(pos, "qty", 0) or 0))
+                broker_by_sym[sym] = broker_by_sym.get(sym, 0) + qty
+
+            for rt in open_books:
+                problems = []
+                for leg in rt.legs:
+                    if leg.status not in self._OPENISH:
+                        continue
+                    sym = (leg.trading_symbol or "").strip()
+                    want = abs(int(leg.filled_qty or 0))
+                    if not sym or want <= 0:
+                        problems.append(f"leg {leg.config.id}: missing symbol/qty")
+                        continue
+                    have = int(broker_by_sym.get(sym, 0))
+                    if have == 0:
+                        problems.append(f"{sym}: engine {want} qty, broker flat")
+                    elif have != want:
+                        problems.append(f"{sym}: engine {want} qty, broker {have}")
+                    else:
+                        # Consume matched qty so two legs can't claim the same broker row
+                        broker_by_sym[sym] = have - want
+                if problems:
+                    rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                    self._note(
+                        rt,
+                        "LIVE reconcile mismatch — auto exits paused: " + "; ".join(problems[:4]),
+                        level="warn",
+                    )
+                    parked.append(rt.config.id)
+                elif rt.status == PortfolioStatus.RECOVERY_REQUIRED:
+                    rt.status = PortfolioStatus.ACTIVE
+                    self._note(rt, "LIVE reconcile OK — monitoring resumed")
+                else:
+                    self._note(rt, "LIVE reconcile OK — engine legs match Jainam NetWise")
+
+            if parked:
+                self.persist()
+            return {
+                "ok": not parked,
+                "parked": parked,
+                "checked": len(open_books),
+            }
+
+    def resume_after_recovery(self, pid: str) -> PortfolioRuntime:
+        """Operator override after reviewing RecoveryRequired — rechecks then resumes."""
+        with self._lock:
+            rt = self._require(pid)
+            if rt.status != PortfolioStatus.RECOVERY_REQUIRED:
+                raise ValueError("Portfolio is not in RecoveryRequired")
+        result = self.reconcile_live_books()
+        rt = self._require(pid)
+        if rt.status == PortfolioStatus.RECOVERY_REQUIRED:
+            # Operator explicitly accepts residual mismatch and wants exits armed
+            with self._lock:
+                rt.status = PortfolioStatus.ACTIVE
+                self._note(
+                    rt,
+                    "Operator resumed after RecoveryRequired "
+                    f"(reconcile parked={result.get('parked')})",
+                    level="warn",
+                )
+                self.persist()
+        return rt
 
     def persist(self) -> None:
         """Write all portfolio configs + status to disk."""
@@ -847,7 +992,24 @@ class PortfolioEngine:
             return rt
 
     def mark_completed(self, pid: str) -> PortfolioRuntime:
+        from app.core.settings import get_settings
+
         rt = self._require(pid)
+        open_qty = sum(max(0, int(l.filled_qty or 0)) for l in rt.legs if l.status in self._OPENISH)
+        if get_settings().is_live and (
+            open_qty > 0
+            or rt.status
+            in (
+                PortfolioStatus.ACTIVE,
+                PortfolioStatus.EXECUTING,
+                PortfolioStatus.MONITORING,
+                PortfolioStatus.RECOVERY_REQUIRED,
+                PortfolioStatus.WAITING_REENTRY,
+            )
+        ):
+            raise ValueError(
+                "Cannot mark completed in LIVE while portfolio still has open risk — SqOff first"
+            )
         rt.status = PortfolioStatus.COMPLETED
         rt.completed_at = self.now()
         self._note(rt, "Marked completed — monitoring stopped")
@@ -1206,7 +1368,11 @@ class PortfolioEngine:
             PortfolioStatus.COMPLETED,
             PortfolioStatus.SQUARED_OFF,
             PortfolioStatus.FAILED,
+            PortfolioStatus.RECOVERY_REQUIRED,
         ):
+            # Still refresh marks on recovery books so the desk can see live PnL
+            if rt.status == PortfolioStatus.RECOVERY_REQUIRED:
+                self._refresh_values(rt)
             return
 
         now = self.now()
@@ -3047,6 +3213,16 @@ class PortfolioEngine:
         return qty
 
     def _place_broker_sl(self, rt: PortfolioRuntime, leg: LegRuntime) -> None:
+        from app.core.settings import get_settings
+
+        if get_settings().is_live:
+            # Jainam exchange SL placement is not implemented — never fake a protective order.
+            self._note(
+                rt,
+                f"Leg {leg.config.id}: Leg SL at Broker ignored in LIVE (not supported) — engine SL monitor only",
+                level="warn",
+            )
+            return
         if not leg.sl_price or not leg.trading_symbol:
             return
         txn = (

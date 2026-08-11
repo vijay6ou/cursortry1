@@ -285,3 +285,98 @@ def test_broker_stop_logs_out_and_returns_to_sim(monkeypatch, tmp_path):
     assert calls["logout"] == 1
     assert calls["stop"] == 1
     assert calls["started"] == [False]
+
+
+def test_mark_completed_blocked_in_live_with_open_risk(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    from app.core.enums import LegStatus, PortfolioStatus
+    from app.engine.portfolio_engine import PortfolioEngine
+    from app.models.schemas import LegConfig, LegRuntime, PortfolioConfig, PortfolioRuntime
+
+    engine = PortfolioEngine()
+    cfg = PortfolioConfig(name="Open book", strategy_tag="DEFAULT")
+    leg = LegRuntime(
+        config=LegConfig(id=1, transaction="SELL", option_type="CE", lots=1),
+        status=LegStatus.OPEN,
+        filled_qty=65,
+        trading_symbol="NIFTY25AUG24000CE",
+    )
+    rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.ACTIVE, legs=[leg])
+    engine.portfolios[cfg.id] = rt
+    monkeypatch.setattr(
+        "app.engine.portfolio_engine.get_settings",
+        lambda: SimpleNamespace(is_live=True),
+        raising=False,
+    )
+    # patch via settings import site used inside mark_completed
+    import app.core.settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "get_settings", lambda: SimpleNamespace(is_live=True))
+
+    with pytest.raises(ValueError, match="Cannot mark completed"):
+        engine.mark_completed(cfg.id)
+
+
+def test_reconcile_parks_mismatch(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.enums import LegStatus, PortfolioStatus, TransactionType
+    from app.engine.portfolio_engine import PortfolioEngine
+    from app.models.schemas import LegConfig, LegRuntime, PortfolioConfig, PortfolioRuntime, Position
+
+    engine = PortfolioEngine()
+    cfg = PortfolioConfig(name="Mismatch", strategy_tag="DEFAULT")
+    leg = LegRuntime(
+        config=LegConfig(id=1, transaction="SELL", option_type="CE", lots=1),
+        status=LegStatus.OPEN,
+        filled_qty=65,
+        trading_symbol="NIFTY25AUG24000CE",
+    )
+    rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.ACTIVE, legs=[leg])
+    engine.portfolios[cfg.id] = rt
+
+    import app.core.settings as settings_mod
+    import app.brokers.jainam_xts as jx
+
+    monkeypatch.setattr(settings_mod, "get_settings", lambda: SimpleNamespace(is_live=True))
+    monkeypatch.setattr(jx.jainam_client, "interactive_logged_in", True)
+    monkeypatch.setattr(
+        jx.jainam_broker,
+        "list_positions",
+        lambda use_cache=False: [
+            Position(
+                id="x",
+                portfolio_id="LIVE",
+                portfolio_name="x",
+                leg_id=0,
+                exchange="NSEFO",
+                trading_symbol="NIFTY25AUG24000CE",
+                option_type="CE",
+                product="NRML",
+                transaction=TransactionType.SELL,
+                qty=130,
+                avg_price=100,
+            )
+        ],
+    )
+    monkeypatch.setattr(engine, "persist", lambda: None)
+
+    result = engine.reconcile_live_books()
+    assert result["ok"] is False
+    assert cfg.id in result["parked"]
+    assert engine.portfolios[cfg.id].status == PortfolioStatus.RECOVERY_REQUIRED
+
+
+def test_user_sqoff_rejected_in_live(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+
+    from app.api import routes
+
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(is_live=True))
+    with pytest.raises(HTTPException) as exc:
+        routes.user_sqoff("SIMULATOR")
+    assert exc.value.status_code == 400

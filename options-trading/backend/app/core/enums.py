@@ -150,6 +150,7 @@ class PortfolioStatus(str, Enum):
     SQUARED_OFF = "SquaredOff"
     FAILED = "Failed"
     WAITING_REENTRY = "WaitingReEntry"
+    RECOVERY_REQUIRED = "RecoveryRequired"
 
 
 class LegStatus(str, Enum):

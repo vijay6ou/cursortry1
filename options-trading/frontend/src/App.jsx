@@ -453,6 +453,15 @@ function pnlClass(n) {
   return "";
 }
 
+/** Desk confirm for destructive / LIVE capital actions. */
+function confirmDesk(message) {
+  try {
+    return window.confirm(message);
+  } catch {
+    return false;
+  }
+}
+
 function Field({ label, children, className = "", hint, helpTitle, helpHow, helpSteps }) {
   return (
     <div className={`field ${className}`}>
@@ -1468,10 +1477,10 @@ export default function App({ onLock }) {
             title={
               workspaceSaveState === "error"
                 ? "Dashboard draft could not reach durable server memory"
-                : "Builder and navigation state are stored in durable server memory"
+                : "Builder and navigation draft are stored in durable server workspace"
             }
           >
-            Memory <strong>{workspaceSaveState.toUpperCase()}</strong>
+            Workspace <strong>{workspaceSaveState.toUpperCase()}</strong>
           </span>
           <span
             className={`pill tabular ${pnlClass(totalPnl)}`}
@@ -1545,7 +1554,14 @@ export default function App({ onLock }) {
             >
               <button
                 className="btn btn-danger"
-                onClick={() =>
+                onClick={() => {
+                  if (
+                    !confirmDesk(
+                      "Stop LIVE?\n\nThis logs out Jainam and switches to Simulator.\nOpen broker positions are NOT flattened."
+                    )
+                  ) {
+                    return;
+                  }
                   act(
                     async () => {
                       const r = await api.brokerStop();
@@ -1556,8 +1572,8 @@ export default function App({ onLock }) {
                     },
                     "LIVE stopped — back on Simulator",
                     { kind: "mode", details: { mode: "SIM", action: "stop" } }
-                  )
-                }
+                  );
+                }}
               >
                 Stop LIVE
               </button>
@@ -1587,7 +1603,14 @@ export default function App({ onLock }) {
             <button
               className="btn btn-danger"
               type="button"
-              onClick={() =>
+              onClick={() => {
+                if (
+                  !confirmDesk(
+                    "Halt the API process?\n\nTrading stops until the service is started again (systemd may auto-restart)."
+                  )
+                ) {
+                  return;
+                }
                 act(
                   async () => {
                     const r = await api.systemShutdown();
@@ -1596,8 +1619,8 @@ export default function App({ onLock }) {
                   },
                   "API halt requested",
                   { kind: "system", details: { action: "shutdown" } }
-                )
-              }
+                );
+              }}
             >
               Halt API
             </button>
@@ -1625,22 +1648,48 @@ export default function App({ onLock }) {
               </button>
             </HelpTip>
           )}
-          <HelpTip
-            title="User SqOff"
-            how="Emergency square-off for the SIMULATOR user — exits every open SIM portfolio book. Use when you want a clean slate."
-          >
-            <button
-              className="btn btn-danger"
-              onClick={() =>
-                act(() => api.userSqOff("SIMULATOR"), "User square-off done", {
-                  kind: "sqoff",
-                  details: { user_id: "SIMULATOR" },
-                })
-              }
+          {!broker?.is_live && (
+            <HelpTip
+              title="SIM User SqOff"
+              how="Emergency square-off for the SIMULATOR user only — exits every open SIM portfolio book. Hidden in LIVE so it cannot be mistaken for a live flatten."
             >
-              User SqOff
-            </button>
-          </HelpTip>
+              <button
+                className="btn btn-danger"
+                onClick={() => {
+                  if (!confirmDesk("Square off ALL Simulator portfolios?")) return;
+                  act(() => api.userSqOff("SIMULATOR"), "User square-off done", {
+                    kind: "sqoff",
+                    details: { user_id: "SIMULATOR" },
+                  });
+                }}
+              >
+                SIM User SqOff
+              </button>
+            </HelpTip>
+          )}
+          {broker?.is_live && (
+            <HelpTip
+              title="Reconcile LIVE books"
+              how="Re-check restored engine legs against Jainam NetWise. Mismatches stay parked as RecoveryRequired until you Resume."
+            >
+              <button
+                className="btn"
+                onClick={() =>
+                  act(
+                    async () => {
+                      const r = await api.brokerReconcile();
+                      await refresh();
+                      return r;
+                    },
+                    "LIVE reconcile finished",
+                    { kind: "broker", details: { action: "reconcile" } }
+                  )
+                }
+              >
+                Reconcile
+              </button>
+            </HelpTip>
+          )}
         </div>
       </header>
 
@@ -2328,7 +2377,12 @@ export default function App({ onLock }) {
                     ["implied_future", "Implied Future"],
                     ["allow_far_strikes", "Allow Far Strikes"],
                     ["premium_greek_legs", "Premium / Greek Legs"],
-                    ["leg_sl_at_broker", "Leg SL at Broker"],
+                    [
+                      "leg_sl_at_broker",
+                      broker?.is_live
+                        ? "Leg SL at Broker (SIM only — ignored in LIVE)"
+                        : "Leg SL at Broker (SIM stub)",
+                    ],
                     ["trail_sl_only_after_move_to_cost", "Trail SL after Move to Cost"],
                   ].map(([key, label]) => (
                     <Field key={key} label=" " className="checkbox">
@@ -2336,6 +2390,7 @@ export default function App({ onLock }) {
                         <input
                           type="checkbox"
                           checked={!!config[key]}
+                          disabled={key === "leg_sl_at_broker" && !!broker?.is_live}
                           onChange={(e) => set(key, e.target.checked)}
                         />
                         {label}
@@ -2479,7 +2534,14 @@ export default function App({ onLock }) {
                       <button
                         className="btn btn-danger"
                         disabled={busy}
-                        onClick={() =>
+                        onClick={() => {
+                          if (
+                            !confirmDesk(
+                              `Square off portfolio "${selected?.config?.name || selectedId}"?`
+                            )
+                          ) {
+                            return;
+                          }
                           act(() => api.squareOff(selectedId), "Squared off", {
                             kind: "sqoff",
                             details: {
@@ -2488,15 +2550,51 @@ export default function App({ onLock }) {
                               action: "squareoff",
                               legs: (selected?.legs || []).map(legDetailFromRuntime),
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
                         SqOff
                       </button>
+                      {selected?.status === "RecoveryRequired" && (
+                        <button
+                          className="btn btn-warn"
+                          disabled={busy || (broker?.is_live && connState !== "LIVE")}
+                          title="Resume auto tgt/SL after reviewing broker vs engine mismatch"
+                          onClick={() => {
+                            if (
+                              !confirmDesk(
+                                "Resume monitoring for this RecoveryRequired portfolio?\n\nOnly confirm after you verified Jainam positions."
+                              )
+                            ) {
+                              return;
+                            }
+                            act(
+                              () => api.resumeRecovery(selectedId),
+                              "Recovery resumed",
+                              {
+                                kind: "portfolio",
+                                details: {
+                                  portfolio_id: selectedId,
+                                  action: "resume_recovery",
+                                },
+                              }
+                            );
+                          }}
+                        >
+                          Resume Recovery
+                        </button>
+                      )}
                       <button
                         className="btn"
                         disabled={busy}
-                        onClick={() =>
+                        onClick={() => {
+                          if (
+                            !confirmDesk(
+                              "Mark completed?\n\nThis stops monitoring. In LIVE it is blocked while open risk remains."
+                            )
+                          ) {
+                            return;
+                          }
                           act(() => api.complete(selectedId), "Marked completed", {
                             kind: "portfolio",
                             details: {
@@ -2504,8 +2602,8 @@ export default function App({ onLock }) {
                               portfolio_name: selected?.config?.name,
                               action: "complete",
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
                         Complete
                       </button>
@@ -2619,9 +2717,8 @@ export default function App({ onLock }) {
       {tab === "chain" && (
         <OptionChainPanel
           underlyings={underlyings}
-          isLive={
-            !!(conn?.is_live || conn?.connection_state === "LIVE" || broker?.trading_mode === "LIVE")
-          }
+          isLive={!!broker?.is_live}
+          connLive={connState === "LIVE"}
           onNotify={({ ok, text, res, legs }) => {
             const orders = res?.orders || [];
             const details = {

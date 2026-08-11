@@ -242,4 +242,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+  resumeRecovery: (id) =>
+    req(`/api/portfolios/${id}/resume-recovery`, { method: "POST" }),
+  brokerReconcile: () => req("/api/broker/reconcile", { method: "POST" }),
 };

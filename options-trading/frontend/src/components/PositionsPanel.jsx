@@ -211,6 +211,14 @@ export default function PositionsPanel({
     const value = posDraft[p.trading_symbol]?.value || masterPct;
     const plan = previewRoll(p, { mode, steps: rollSteps, value, underlyings });
     setPreview({ ...plan, trading_symbol: p.trading_symbol, mode });
+    const label = mode === "closer_atm" ? "Closer ATM" : "Farther ATM";
+    if (
+      !window.confirm(
+        `Punch ROLL ${label} on ${p.trading_symbol} for ${value}?\n\nPreview is shown above the table — this places real/SIM orders now.`
+      )
+    ) {
+      return;
+    }
     fire(p, "roll", value, { roll_mode: mode, steps: rollSteps });
   };
 
@@ -223,7 +231,7 @@ export default function PositionsPanel({
           Positions · Adjustments{" "}
           <HelpTip
             title="Positions adjustments"
-            how="Trade open broker/SIM positions directly. Buy/Sell use Master % of open qty as absolute side. SqOff exits the row. Roll closes current strike and opens Closer/Farther ATM by Roll Steps. Failures toast + full detail in Activity."
+            how="Trade open broker/SIM positions directly. Buy/Sell use Master % of open qty. Bulk Exit uses part_exit. Roll shows a preview then asks confirm before punching (LIVE only). Failures toast + full detail in Activity."
           />
         </h2>
         <span className={`mono tabular ${pnlClass(totalPnl)}`}>Σ {fmt(totalPnl)}</span>

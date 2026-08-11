@@ -40,7 +40,12 @@ function legKey(leg) {
   return `${leg.option_type}|${leg.strike}|${leg.transaction}|${leg.trading_symbol}`;
 }
 
-export default function OptionChainPanel({ underlyings, isLive = false, onNotify }) {
+export default function OptionChainPanel({
+  underlyings,
+  isLive = false,
+  connLive = false,
+  onNotify,
+}) {
   const [symbol, setSymbol] = useState("NIFTY");
   const [expiry, setExpiry] = useState("");
   const [expiries, setExpiries] = useState([]);
@@ -122,6 +127,21 @@ export default function OptionChainPanel({ underlyings, isLive = false, onNotify
 
   const placeLegs = (legs) => {
     if (!legs.length || !expiry) return;
+    if (isLive && !connLive) {
+      const text = "LIVE chain punch blocked — market feed is not LIVE";
+      setFlash({ ok: false, text });
+      setTimeout(() => setFlash((f) => (f && f.text === text ? null : f)), 5000);
+      onNotify?.({ ok: false, text, res: null, legs });
+      return;
+    }
+    if (
+      isLive &&
+      !window.confirm(
+        `Place ${legs.length} LIVE chain order(s) on ${symbol}?\n\nReal money via Jainam.`
+      )
+    ) {
+      return;
+    }
     // Fire-and-forget: keep chain clickable for multi-order punching
     const body = {
       symbol,

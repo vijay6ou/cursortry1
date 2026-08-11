@@ -60,7 +60,7 @@ class Settings(BaseSettings):
         default="WebAPI", alias="JAINAM_API_ORDER_SOURCE"
     )
     jainam_disable_ssl_verify: bool = Field(
-        default=True, alias="JAINAM_DISABLE_SSL_VERIFY"
+        default=False, alias="JAINAM_DISABLE_SSL_VERIFY"
     )
     jainam_timeout_seconds: float = Field(default=45.0, alias="JAINAM_TIMEOUT_SECONDS")
 

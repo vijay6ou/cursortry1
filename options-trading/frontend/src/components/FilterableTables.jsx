@@ -243,7 +243,8 @@ export function PortfoliosPanel({
                       </button>
                       <button
                         className="btn btn-danger"
-                        onClick={() =>
+                        onClick={() => {
+                          if (!window.confirm(`Square off "${p._name}"?`)) return;
                           act(() => api.squareOff(p._id), "SqOff", {
                             kind: "sqoff",
                             details: {
@@ -252,8 +253,8 @@ export function PortfoliosPanel({
                               symbol: p._symbol,
                               action: "squareoff",
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
                         SqOff
                       </button>
@@ -388,7 +389,20 @@ export function OrdersPanel({ orders, fmt, act, api }) {
                     <div className="actions-row">
                       <button
                         className="btn"
-                        onClick={() =>
+                        disabled={
+                          !["OPEN", "PENDING", "TRIGGER_PENDING", "PARTIALLYFILLED", "PARTIAL"].includes(
+                            String(o.status || "").toUpperCase()
+                          )
+                        }
+                        title={
+                          ["OPEN", "PENDING", "TRIGGER_PENDING", "PARTIALLYFILLED", "PARTIAL"].includes(
+                            String(o.status || "").toUpperCase()
+                          )
+                            ? "Cancel working order"
+                            : `Cancel unavailable for status ${o.status}`
+                        }
+                        onClick={() => {
+                          if (!window.confirm(`Cancel order ${o.trading_symbol}?`)) return;
                           act(() => api.cancelOrder(o.id), "Cancelled", {
                             kind: "order",
                             details: {
@@ -403,14 +417,27 @@ export function OrdersPanel({ orders, fmt, act, api }) {
                               portfolio_name: o.portfolio_name,
                               portfolio_id: o.portfolio_id,
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
                         Cancel
                       </button>
                       <button
                         className="btn"
-                        onClick={() =>
+                        disabled={
+                          !["OPEN", "PENDING", "TRIGGER_PENDING", "PARTIALLYFILLED", "PARTIAL"].includes(
+                            String(o.status || "").toUpperCase()
+                          )
+                        }
+                        title={
+                          ["OPEN", "PENDING", "TRIGGER_PENDING", "PARTIALLYFILLED", "PARTIAL"].includes(
+                            String(o.status || "").toUpperCase()
+                          )
+                            ? "Convert to market"
+                            : `To-market unavailable for status ${o.status}`
+                        }
+                        onClick={() => {
+                          if (!window.confirm(`Convert ${o.trading_symbol} to market?`)) return;
                           act(() => api.orderMarket(o.id), "To market", {
                             kind: "order",
                             details: {
@@ -423,8 +450,8 @@ export function OrdersPanel({ orders, fmt, act, api }) {
                               status: o.status,
                               portfolio_name: o.portfolio_name,
                             },
-                          })
-                        }
+                          });
+                        }}
                       >
                         Mkt
                       </button>
@@ -638,17 +665,27 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
                         </button>
                         <button
                           className="btn"
-                          onClick={() =>
-                            act(() => api.applyTagDefaults(t.name), `Applied ${t.name} → all`)
-                          }
+                          onClick={() => {
+                            if (
+                              !window.confirm(
+                                `Apply strategy tag "${t.name}" defaults to all inactive portfolios under this tag?`
+                              )
+                            ) {
+                              return;
+                            }
+                            act(() => api.applyTagDefaults(t.name), `Applied ${t.name} → all`);
+                          }}
                         >
                           Apply → All
                         </button>
                         <button
                           className="btn btn-danger"
-                          onClick={() =>
-                            act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`)
-                          }
+                          onClick={() => {
+                            if (!window.confirm(`Square off all portfolios under strategy "${t.name}"?`)) {
+                              return;
+                            }
+                            act(() => api.strategySqOff(t.name), `Strategy ${t.name} squared off`);
+                          }}
                         >
                           SqOff
                         </button>
@@ -656,12 +693,13 @@ export function TagsPanel({ tags, fmt, pnlClass, act, api, refresh, enums }) {
                           <button
                             className="btn btn-ghost"
                             title="Delete tag (blocked while portfolios use it)"
-                            onClick={() =>
+                            onClick={() => {
+                              if (!window.confirm(`Delete strategy tag "${t.name}"?`)) return;
                               act(async () => {
                                 await api.deleteTag(t.name);
                                 if (refresh) await refresh();
-                              }, `Deleted tag ${t.name}`)
-                            }
+                              }, `Deleted tag ${t.name}`);
+                            }}
                           >
                             Del
                           </button>

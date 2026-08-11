@@ -46,13 +46,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = reload_settings()
+    if settings.is_live and not auth_api.auth_required():
+        raise RuntimeError(
+            "LIVE mode requires a 6-digit DASHBOARD_PIN — refusing to start unprotected"
+        )
     runtime.ensure_started()
     engine.start()
     logging.getLogger("options").info(
-        "Started in %s mode (base=%s) pin_gate=%s",
+        "Started in %s mode (base=%s) pin_gate=%s ssl_verify=%s",
         settings.trading_mode,
         settings.jainam_base_url,
         auth_api.auth_required(),
+        not settings.jainam_disable_ssl_verify,
     )
     yield
     engine.stop()
