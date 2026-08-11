@@ -180,6 +180,35 @@ button {
   text-transform: uppercase;
 }
 
+.desk-health {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  margin: -4px 0 12px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  font-size: 0.82rem;
+}
+
+.desk-health-armed {
+  background: rgba(15, 107, 76, 0.1);
+  border-color: rgba(15, 107, 76, 0.35);
+  color: #0b5a40;
+}
+
+.desk-health-frozen {
+  background: rgba(180, 35, 24, 0.12);
+  border-color: rgba(180, 35, 24, 0.45);
+  color: #7f1d1d;
+}
+
+.desk-health strong {
+  font-family: var(--mono);
+  letter-spacing: 0.04em;
+}
+
 .pill-mode-sim {
   background: rgba(15, 107, 76, 0.12);
   border-color: rgba(15, 107, 76, 0.32);

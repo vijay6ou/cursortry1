@@ -210,6 +210,20 @@ def broker_status() -> dict:
             "ping_ms": None,
         }
         status["connection_state"] = "SIM"
+    try:
+        from app.brokers.desk_health import desk_health, set_armed_from_connection
+
+        conn = status.get("connection") or {}
+        desk = set_armed_from_connection(
+            str(conn.get("state") or status.get("connection_state") or "UNKNOWN"),
+            str(conn.get("detail") or ""),
+        )
+        status["desk"] = desk
+        status["armed"] = desk.get("armed")
+        status["frozen"] = desk.get("frozen")
+        status["risk_mode"] = desk.get("risk_mode")
+    except Exception as exc:
+        logger.debug("desk health attach failed: %s", exc)
     return status
 
 
@@ -424,9 +438,22 @@ def broker_ping(*, auto_repair: bool = True) -> dict:
                 jainam_client.login_all(force=True)
                 activate_live_after_login()
                 result["repaired"] = True
-                return broker_ping(auto_repair=False)
+                repaired = broker_ping(auto_repair=False)
+                try:
+                    from app.brokers.desk_health import record_ping
+
+                    record_ping(ok=bool(repaired.get("ok")), repaired=True, repair_ok=bool(repaired.get("ok")))
+                except Exception:
+                    pass
+                return repaired
             except Exception as exc:
                 result["repair_error"] = str(exc)
+                try:
+                    from app.brokers.desk_health import record_ping
+
+                    record_ping(ok=False, repaired=True, repair_ok=False)
+                except Exception:
+                    pass
         elif is_transient_network_error(err):
             result["repair_skipped"] = "transient_network"
 
@@ -440,4 +467,15 @@ def broker_ping(*, auto_repair: bool = True) -> dict:
     result["connection_state"] = conn.get("state")
     result["live_feed"] = status.get("live_feed")
     result["jainam"] = status.get("jainam")
+    result["desk"] = status.get("desk")
+    result["armed"] = status.get("armed")
+    result["frozen"] = status.get("frozen")
+    result["risk_mode"] = status.get("risk_mode")
+    try:
+        from app.brokers.desk_health import record_ping
+
+        if not result.get("repaired"):
+            record_ping(ok=bool(result["ok"]), repaired=False)
+    except Exception:
+        pass
     return result

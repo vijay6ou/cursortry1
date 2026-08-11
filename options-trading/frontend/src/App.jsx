@@ -1313,6 +1313,10 @@ export default function App({ onLock }) {
     valueAllLots == null ? null : Math.max(0, -Number(valueAllLots || 0));
   const connState = conn?.connection_state || conn?.connection?.state || (broker?.is_live ? "…" : "SIM");
   const connDetail = conn?.connection?.detail || broker?.warning || "";
+  const riskMode = conn?.risk_mode || conn?.desk?.risk_mode || (connState === "LIVE" || connState === "SIM" ? "ARMED" : "FROZEN");
+  const deskFrozen = Boolean(conn?.frozen ?? conn?.desk?.frozen ?? riskMode === "FROZEN");
+  const lastRepair = conn?.desk?.last_repair_at || conn?.last_repair_at;
+  const snapAge = conn?.desk?.snapshot_age_sec;
   const connClass =
     connState === "LIVE"
       ? "conn-live"
@@ -1487,6 +1491,40 @@ export default function App({ onLock }) {
           ) : (
             "build …"
           )}
+        </span>
+      </div>
+      <div
+        className={`desk-health ${deskFrozen ? "desk-health-frozen" : "desk-health-armed"}`}
+        role="status"
+        title={conn?.desk?.last_freeze_reason || connDetail || ""}
+      >
+        <span>
+          Risk <strong className="mono">{riskMode}</strong>
+        </span>
+        <span>
+          Feed <strong className="mono">{connState}</strong>
+          {conn?.ping_ms != null ? ` · ${Math.round(conn.ping_ms)}ms` : ""}
+        </span>
+        <span>
+          Keepalive{" "}
+          <strong className="mono">
+            {conn?.desk?.keepalive_running ? "ON" : "—"}
+          </strong>
+        </span>
+        <span>
+          Repair{" "}
+          <strong className="mono">
+            {lastRepair
+              ? new Date(lastRepair).toLocaleTimeString("en-IN", { hour12: false })
+              : "none"}
+            {conn?.desk?.repair_count ? ` · ×${conn.desk.repair_count}` : ""}
+          </strong>
+        </span>
+        <span>
+          Snapshot{" "}
+          <strong className="mono">
+            {snapAge != null ? `${Math.round(snapAge)}s` : "—"}
+          </strong>
         </span>
       </div>
       <header className="topbar">

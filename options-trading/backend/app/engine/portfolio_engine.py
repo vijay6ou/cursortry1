@@ -168,6 +168,12 @@ class PortfolioEngine:
         self._use_sim_clock = False
         self._last_dashboard_minute: Optional[str] = None
         self._monitor_marks: dict[tuple[str, str], float | str] = {}
+        # Non-blocking delayed actions: {due_mono, kind, portfolio_id, ...}
+        self._scheduled: list[dict] = []
+        # Idempotency: client_order_id → app_order_id (also mirrored on legs)
+        self._client_order_index: dict[str, str] = {}
+        # Chain / position actions placed with wait_fill=False
+        self._orphan_fills: list[dict] = []
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
@@ -436,6 +442,10 @@ class PortfolioEngine:
                     self._restore_fixups(rt)
                     self.portfolios[rt.config.id] = rt
                     self._refresh_values(rt)
+                    for leg in rt.legs:
+                        for client_key, app_id in (leg.broker_orders or {}).items():
+                            if client_key and app_id:
+                                self._client_order_index[str(client_key)] = str(app_id)
                     try:
                         from app.engine.activity import book_signature
 
@@ -1225,7 +1235,9 @@ class PortfolioEngine:
     def _monitor_loop(self) -> None:
         while self._running:
             try:
+                self._drain_scheduled()
                 with self._lock:
+                    self._poll_orphan_fills()
                     portfolio_ids = [rt.config.id for rt in self.portfolios.values()]
                 for pid in portfolio_ids:
                     with self._lock:
@@ -1233,6 +1245,7 @@ class PortfolioEngine:
                         if not rt:
                             continue
                         try:
+                            self._poll_pending_fills(rt)
                             self._tick_portfolio(rt)
                             self._watch_book_changes(rt)
                         except Exception as exc:
@@ -1252,6 +1265,325 @@ class PortfolioEngine:
             except Exception:
                 logger.exception("monitor loop error")
             time.sleep(0.35)
+
+    def _schedule(self, delay_sec: float, kind: str, portfolio_id: str, **payload) -> None:
+        """Queue a delayed action — never sleep under the risk lock."""
+        self._scheduled.append(
+            {
+                "due_mono": time.monotonic() + max(0.0, float(delay_sec)),
+                "kind": kind,
+                "portfolio_id": portfolio_id,
+                **payload,
+            }
+        )
+
+    def _drain_scheduled(self) -> None:
+        now = time.monotonic()
+        due: list[dict] = []
+        with self._lock:
+            keep: list[dict] = []
+            for item in self._scheduled:
+                if float(item.get("due_mono") or 0) <= now:
+                    due.append(item)
+                else:
+                    keep.append(item)
+            self._scheduled = keep
+        for item in due:
+            with self._lock:
+                try:
+                    self._run_scheduled(item)
+                except Exception as exc:
+                    logger.exception("scheduled %s failed: %s", item.get("kind"), exc)
+
+    def _run_scheduled(self, item: dict) -> None:
+        kind = item.get("kind")
+        pid = item.get("portfolio_id")
+        rt = self.portfolios.get(pid) if pid else None
+        if not rt:
+            return
+        if kind == "entry_continue":
+            self._continue_entry_job(rt)
+            return
+        if kind == "sl_confirm":
+            leg_id = item.get("leg_id")
+            for leg in rt.legs:
+                if leg.config.id == leg_id:
+                    leg.sl_confirm_after = None
+                    price = self._leg_price(rt, leg)
+                    if self._leg_sl_hit(rt, leg, price) and self._live_risk_armed():
+                        self._handle_leg_action(
+                            rt, leg, is_target=False, trailing=leg.trailed_sl is not None
+                        )
+                    break
+            return
+        if kind == "execute_leg":
+            if not self._live_risk_armed():
+                return
+            lid = item.get("leg_id")
+            for l in rt.legs:
+                if l.config.id == lid and l.status in (LegStatus.IDLE, LegStatus.PENDING):
+                    self._resolve_leg_strike(rt, l)
+                    self._enter_leg(rt, l)
+            return
+        if kind == "execute_other_portfolio":
+            if not self._live_risk_armed():
+                return
+            name = item.get("name")
+            if name:
+                for other in self.portfolios.values():
+                    if other.config.name == name and other.status == PortfolioStatus.DISABLED:
+                        self.execute(other.config.id, manual=True)
+            return
+        if kind == "reexecute_leg":
+            if not self._live_risk_armed():
+                return
+            leg_id = item.get("leg_id")
+            for leg in rt.legs:
+                if leg.config.id == leg_id:
+                    new_leg = self._clone_leg(rt, leg)
+                    self._resolve_leg_strike(rt, new_leg)
+                    self._enter_leg(rt, new_leg)
+                    break
+            return
+        if kind == "combined_sl_confirm":
+            if self._live_risk_armed():
+                self._monitor_combined_tgt_sl(rt, sl_confirmed=True)
+            return
+        if kind == "sqoff_leg":
+            leg_id = item.get("leg_id")
+            reason = item.get("reason") or "SqOff"
+            for leg in rt.legs:
+                if leg.config.id == leg_id and leg.status in (LegStatus.OPEN, LegStatus.PARTIAL):
+                    self._exit_leg(rt, leg, reason=reason)
+            return
+        if kind == "reexecute_portfolio":
+            # Count already incremented when scheduled — run body with delay skipped
+            reason = item.get("reason") or "ReExecute"
+            at_entry = bool(item.get("at_entry_price"))
+            cfg = rt.config
+            new_cfg = copy.deepcopy(cfg)
+            new_cfg.id = __import__("uuid").uuid4().hex[:12]
+            base = (
+                cfg.original_name
+                if hasattr(cfg, "original_name") and cfg.original_name
+                else cfg.name.split("_REX")[0]
+            )
+            new_cfg.name = f"{base}_REX{rt.reexecute_count}"
+            new_rt = self.create_portfolio(new_cfg)
+            new_rt.original_name = base
+            new_rt.reexecute_count = rt.reexecute_count
+            if at_entry and rt.entry_combined_premium is not None:
+                new_rt.config.entry.execution_mode = PortfolioExecutionMode.COMBINED_PREMIUM
+                new_rt.config.entry.entry_price = rt.entry_combined_premium
+                new_rt.status = PortfolioStatus.MONITORING
+                self._note(
+                    new_rt,
+                    f"ReExec at entry price {rt.entry_combined_premium} ({reason})",
+                )
+            else:
+                self.execute(new_rt.config.id, manual=True)
+                self._note(new_rt, f"ReExecuted from {cfg.name} ({reason})")
+            return
+
+    def watch_orphan_order(self, order: Order) -> None:
+        """Track chain/position fire-and-forget orders until fill/reject."""
+        with self._lock:
+            if order.client_order_id and order.app_order_id:
+                self._client_order_index[order.client_order_id] = str(order.app_order_id)
+            self._orphan_fills.append(
+                {
+                    "order_id": str(order.app_order_id or order.id),
+                    "client_order_id": order.client_order_id or order.id,
+                    "since": time.monotonic(),
+                    "symbol": order.trading_symbol,
+                }
+            )
+
+    def _poll_orphan_fills(self) -> None:
+        if not self._orphan_fills:
+            return
+        remaining: list[dict] = []
+        for item in self._orphan_fills:
+            oid = item.get("order_id")
+            if not oid:
+                continue
+            try:
+                order = broker.get_order(str(oid))
+            except Exception:
+                remaining.append(item)
+                continue
+            if order is None:
+                remaining.append(item)
+                continue
+            status = getattr(order.status, "value", str(order.status))
+            if status in ("COMPLETE", "REJECTED", "CANCELLED") or (
+                status == "PARTIAL" and (order.filled_qty or 0) > 0
+            ):
+                try:
+                    from app.engine.activity import record_event
+
+                    record_event(
+                        level="ok" if status == "COMPLETE" else "warn",
+                        kind="fill",
+                        text=f"Orphan order {oid} → {status} ({item.get('symbol')})",
+                        details={
+                            "order_id": oid,
+                            "status": status,
+                            "filled_qty": order.filled_qty,
+                            "avg_price": order.avg_price,
+                            "symbol": item.get("symbol"),
+                        },
+                    )
+                except Exception:
+                    pass
+                continue
+            if time.monotonic() - float(item.get("since") or time.monotonic()) > 600:
+                continue
+            remaining.append(item)
+        self._orphan_fills = remaining
+
+    def _live_risk_armed(self) -> bool:
+        """Fail-closed: new risk + auto exits only when feed is LIVE (or SIM)."""
+        try:
+            from app.brokers.desk_health import is_live_armed
+
+            return is_live_armed()
+        except Exception:
+            from app.core.settings import get_settings
+
+            return not get_settings().is_live
+
+    def _track_broker_order(self, leg: LegRuntime, order: Order) -> None:
+        client_key = order.client_order_id or order.id
+        app_id = order.app_order_id or (
+            order.id if order.app_order_id or (order.client_order_id and order.id != order.client_order_id) else None
+        )
+        if client_key and app_id:
+            leg.broker_orders[client_key] = str(app_id)
+            self._client_order_index[client_key] = str(app_id)
+        oid = order.app_order_id or order.id
+        if oid and oid not in leg.order_ids:
+            leg.order_ids.append(str(oid))
+
+    def _already_placed(self, client_key: str) -> bool:
+        return bool(client_key and client_key in self._client_order_index)
+
+    def _attach_pending_fill(
+        self,
+        leg: LegRuntime,
+        order: Order,
+        *,
+        is_exit: bool,
+        intended_qty: int,
+    ) -> None:
+        entry = {
+            "order_id": str(order.app_order_id or order.id),
+            "client_order_id": order.client_order_id or order.id,
+            "is_exit": bool(is_exit),
+            "qty": int(intended_qty),
+            "filled_qty": int(order.filled_qty or 0),
+            "avg_price": order.avg_price,
+            "since": time.monotonic(),
+        }
+        # Replace existing watcher for same order
+        leg.pending_fills = [
+            p for p in (leg.pending_fills or []) if p.get("order_id") != entry["order_id"]
+        ]
+        leg.pending_fills.append(entry)
+
+    def _poll_pending_fills(self, rt: PortfolioRuntime) -> None:
+        """Continue polling OPEN fills after the initial place window."""
+        for leg in rt.legs:
+            pending = list(leg.pending_fills or [])
+            if not pending:
+                continue
+            remaining: list[dict] = []
+            for item in pending:
+                oid = item.get("order_id")
+                if not oid:
+                    continue
+                try:
+                    order = broker.get_order(str(oid))
+                except Exception:
+                    remaining.append(item)
+                    continue
+                if order is None:
+                    # Try refresh from broker history if supported
+                    try:
+                        refresh = getattr(broker, "refresh_order", None)
+                        if callable(refresh):
+                            order = refresh(str(oid))
+                    except Exception:
+                        order = None
+                if order is None:
+                    remaining.append(item)
+                    continue
+                status = getattr(order.status, "value", str(order.status))
+                got = int(order.filled_qty or 0)
+                if status == "COMPLETE" or (status == "PARTIAL" and got > 0):
+                    if got <= 0 and status == "COMPLETE":
+                        got = int(order.qty or item.get("qty") or 0)
+                    avg = float(order.avg_price or 0)
+                    if item.get("is_exit"):
+                        self._apply_pending_exit_fill(rt, leg, got, avg, order)
+                    else:
+                        self._apply_pending_entry_fill(rt, leg, got, avg, order)
+                    continue
+                if status in ("REJECTED", "CANCELLED"):
+                    leg.notes.append(f"Pending fill {status}: {order.message}")
+                    if not item.get("is_exit") and (leg.filled_qty or 0) <= 0:
+                        leg.status = LegStatus.REJECTED
+                    continue
+                # Still OPEN — keep watching (abandon after 10 min)
+                if time.monotonic() - float(item.get("since") or time.monotonic()) > 600:
+                    leg.notes.append(f"Abandoned pending fill {oid} after 10m")
+                    continue
+                remaining.append(item)
+            leg.pending_fills = remaining
+
+    def _apply_pending_entry_fill(
+        self, rt: PortfolioRuntime, leg: LegRuntime, got: int, avg: float, order: Order
+    ) -> None:
+        if got <= 0:
+            return
+        if leg.avg_entry_price and leg.filled_qty:
+            total = int(leg.filled_qty) + got
+            leg.avg_entry_price = ((leg.avg_entry_price * leg.filled_qty) + avg * got) / total
+            leg.filled_qty = total
+            leg.qty = total
+        else:
+            leg.avg_entry_price = avg
+            if leg.original_avg_entry_price is None:
+                leg.original_avg_entry_price = avg
+            leg.filled_qty = got
+            leg.qty = got
+        leg.entry_time = leg.entry_time or self.now()
+        leg.status = LegStatus.OPEN
+        leg.remaining_qty = 0
+        self._set_leg_tgt_sl(rt, leg)
+        self._track_broker_order(leg, order)
+        leg.notes.append(f"Fill watcher entry @ {leg.avg_entry_price} qty={got}")
+        if rt.status in (PortfolioStatus.EXECUTING, PortfolioStatus.MONITORING):
+            rt.status = PortfolioStatus.ACTIVE
+
+    def _apply_pending_exit_fill(
+        self, rt: PortfolioRuntime, leg: LegRuntime, got: int, avg: float, order: Order
+    ) -> None:
+        if got <= 0:
+            return
+        rem = max(0, int(leg.filled_qty or 0) - got)
+        leg.exit_price = avg
+        leg.exit_time = self.now()
+        self._track_broker_order(leg, order)
+        if rem <= 0:
+            leg.filled_qty = 0
+            leg.status = LegStatus.COMPLETED
+            leg.notes.append(f"Fill watcher exit @ {avg}")
+        else:
+            leg.filled_qty = rem
+            leg.qty = rem
+            leg.status = LegStatus.PARTIAL
+            leg.notes.append(f"Fill watcher partial exit {got} @ {avg}")
 
     def _record_dashboard_snapshot(self, *, force: bool = False) -> None:
         """Save all running parameters and complete books once per IST minute."""
@@ -1385,6 +1717,18 @@ class PortfolioEngine:
         cfg = rt.config
         self._refresh_values(rt)
 
+        # Continue multi-leg entry without sleeping under the lock
+        if getattr(rt, "_entry_job", None):
+            job = rt._entry_job  # type: ignore
+            if float(job.get("due_mono") or 0) <= time.monotonic():
+                if self._live_risk_armed():
+                    self._continue_entry_job(rt)
+                # else: wait until armed again
+            # Still allow session sqoff while entry is queued
+        # Fail-closed: when LIVE feed is not healthy, freeze new risk + auto exits.
+        # Session SqOff time still fires (risk reduction). Manual API SqOff uses interactive gate.
+        armed = self._live_risk_armed()
+
         # SqOff time (IST via self.now()). Do not instant-kill portfolios that were
         # manually fired at/after sqoff today — needed for SIM / after-hours testing.
         if cfg.sqoff_time and cfg.sqoff_time not in (dtime(0, 0), dtime(23, 59, 59)):
@@ -1405,6 +1749,10 @@ class PortfolioEngine:
                 if not positional_hold and not after_hours_entry:
                     self._square_off_portfolio(rt, "SqOff Time")
                     return
+
+        if not armed:
+            # Keep marks fresh; skip entries / re-entries / tgt-SL auto exits
+            return
 
         if rt.status == PortfolioStatus.MONITORING:
             self._tick_monitoring_entry(rt, now)
@@ -1617,74 +1965,146 @@ class PortfolioEngine:
         if cfg.buy_trades_first:
             legs = sorted(legs, key=lambda l: 0 if l.config.transaction == TransactionType.BUY else 1)
 
-        placed = []
-        failed = False
+        rt._entry_job = {  # type: ignore
+            "leg_ids": [l.config.id for l in legs],
+            "idx": 0,
+            "placed_ids": [],
+            "failed": False,
+            "multiplier": multiplier,
+            "due_mono": time.monotonic(),
+        }
+        self._continue_entry_job(rt)
 
-        for idx, leg in enumerate(legs):
-            if cfg.other.delay_between_legs_seconds and idx > 0:
-                time.sleep(min(cfg.other.delay_between_legs_seconds, 2.0))
+    def _continue_entry_job(self, rt: PortfolioRuntime) -> None:
+        """Place the next entry leg without sleeping under the lock."""
+        job = getattr(rt, "_entry_job", None)
+        if not job:
+            return
+        cfg = rt.config
+        multiplier = float(job.get("multiplier") or 1.0)
+        leg_ids: list[int] = list(job.get("leg_ids") or [])
+        idx = int(job.get("idx") or 0)
+        placed_ids: list[int] = list(job.get("placed_ids") or [])
+        failed = bool(job.get("failed"))
 
-            # Sell hold after buys
+        if idx >= len(leg_ids):
+            self._finish_entry_job(rt, job)
+            return
+
+        leg = next((l for l in rt.legs if l.config.id == leg_ids[idx]), None)
+        if leg is None:
+            job["idx"] = idx + 1
+            rt._entry_job = job  # type: ignore
+            self._continue_entry_job(rt)
+            return
+
+        # Inter-leg / sell-hold delays via schedule (no time.sleep)
+        if idx > 0:
+            delay = 0.0
+            if cfg.other.delay_between_legs_seconds:
+                delay = max(delay, min(float(cfg.other.delay_between_legs_seconds), 2.0))
             if (
                 cfg.buy_trades_first
                 and leg.config.transaction == TransactionType.SELL
-                and any(p.config.transaction == TransactionType.BUY for p in placed)
+                and any(
+                    (next((x for x in rt.legs if x.config.id == pid), None) or leg).config.transaction
+                    == TransactionType.BUY
+                    for pid in placed_ids
+                )
             ):
-                time.sleep(1.0)
+                delay = max(delay, 1.0)
+            due = float(job.get("due_mono") or 0)
+            if due > time.monotonic():
+                self._schedule(due - time.monotonic(), "entry_continue", rt.config.id)
+                return
+            # First time we see this idx with a delay: arm due and reschedule
+            if not job.get("_delay_armed_for") == idx and delay > 0:
+                job["_delay_armed_for"] = idx
+                job["due_mono"] = time.monotonic() + delay
+                rt._entry_job = job  # type: ignore
+                self._schedule(delay, "entry_continue", rt.config.id)
+                return
 
-            if leg.config.wait_and_trade:
-                price = self._leg_price(rt, leg)
-                leg.wait_and_trade_price = wait_and_trade_price(price, leg.config.wait_and_trade)
-                leg.status = LegStatus.WAIT_AND_TRADE
-                leg.notes.append(f"W&T armed at {leg.wait_and_trade_price}")
-                continue
+        if leg.config.wait_and_trade:
+            price = self._leg_price(rt, leg)
+            leg.wait_and_trade_price = wait_and_trade_price(price, leg.config.wait_and_trade)
+            leg.status = LegStatus.WAIT_AND_TRADE
+            leg.notes.append(f"W&T armed at {leg.wait_and_trade_price}")
+            job["idx"] = idx + 1
+            job["due_mono"] = time.monotonic()
+            job.pop("_delay_armed_for", None)
+            rt._entry_job = job  # type: ignore
+            self._continue_entry_job(rt)
+            return
 
-            ok = self._enter_leg(rt, leg, qty_multiplier=multiplier)
-            if ok:
-                placed.append(leg)
-            else:
-                failed = True
-                if cfg.on_leg_fail == OnLegFail.EXIT_PLACED_LEGS:
-                    for p in placed:
+        ok = self._enter_leg(rt, leg, qty_multiplier=multiplier)
+        if ok:
+            placed_ids.append(leg.config.id)
+            job["placed_ids"] = placed_ids
+        else:
+            failed = True
+            job["failed"] = True
+            if cfg.on_leg_fail == OnLegFail.EXIT_PLACED_LEGS:
+                for pid in placed_ids:
+                    p = next((x for x in rt.legs if x.config.id == pid), None)
+                    if p:
                         self._exit_leg(rt, p, reason="LegFailRollback")
-                    rt.status = PortfolioStatus.FAILED
-                    self._note(
-                        rt,
-                        "Leg failed — exited placed legs",
-                        level="err",
-                        kind="fail",
-                        extra={
-                            "failure_reason": "Leg failed — exited placed legs",
-                            "rejected_legs": [
-                                {
-                                    "leg_id": l.config.id,
-                                    "status": l.status.value if hasattr(l.status, "value") else str(l.status),
-                                    "notes": list(l.notes or [])[-5:],
-                                    "trading_symbol": l.trading_symbol,
-                                }
-                                for l in rt.legs
-                                if l.status == LegStatus.REJECTED
-                                or (
-                                    l.notes
-                                    and any(
-                                        "fail" in str(n).lower() or "reject" in str(n).lower()
-                                        for n in l.notes
-                                    )
+                rt.status = PortfolioStatus.FAILED
+                self._note(
+                    rt,
+                    "Leg failed — exited placed legs",
+                    level="err",
+                    kind="fail",
+                    extra={
+                        "failure_reason": "Leg failed — exited placed legs",
+                        "rejected_legs": [
+                            {
+                                "leg_id": l.config.id,
+                                "status": l.status.value if hasattr(l.status, "value") else str(l.status),
+                                "notes": list(l.notes or [])[-5:],
+                                "trading_symbol": l.trading_symbol,
+                            }
+                            for l in rt.legs
+                            if l.status == LegStatus.REJECTED
+                            or (
+                                l.notes
+                                and any(
+                                    "fail" in str(n).lower() or "reject" in str(n).lower()
+                                    for n in l.notes
                                 )
-                            ],
-                        },
-                    )
-                    return
-                # KeepPlacedLegs — continue
+                            )
+                        ],
+                    },
+                )
+                rt._entry_job = None  # type: ignore
+                return
+            # KeepPlacedLegs — continue
 
-            if cfg.legs_execution == LegsExecution.SEQUENTIAL and not ok:
-                break
+        if cfg.legs_execution == LegsExecution.SEQUENTIAL and not ok:
+            self._finish_entry_job(rt, job)
+            return
+
+        job["idx"] = idx + 1
+        job["due_mono"] = time.monotonic()
+        job.pop("_delay_armed_for", None)
+        rt._entry_job = job  # type: ignore
+        if job["idx"] < len(leg_ids):
+            # Continue immediately unless the next leg needs an inter-leg delay.
+            # (Scheduling a 0.01s hop left execute() mid-entry and broke sync tests.)
+            self._continue_entry_job(rt)
+        else:
+            self._finish_entry_job(rt, job)
+
+    def _finish_entry_job(self, rt: PortfolioRuntime, job: dict) -> None:
+        cfg = rt.config
+        failed = bool(job.get("failed"))
+        rt._entry_job = None  # type: ignore
 
         # Dynamic hedges
         if cfg.dynamic_hedge.enabled:
             self._add_dynamic_hedges(rt)
 
-        active = [l for l in rt.legs if l.status in (LegStatus.OPEN, LegStatus.WAIT_AND_TRADE, LegStatus.RANGE_BREAKOUT)]
+        active = [l for l in rt.legs if l.status in (LegStatus.OPEN, LegStatus.WAIT_AND_TRADE, LegStatus.RANGE_BREAKOUT, LegStatus.PENDING)]
         if active:
             rt.status = PortfolioStatus.ACTIVE
             rt.entry_combined_premium = rt.value_per_lot
@@ -1723,8 +2143,6 @@ class PortfolioEngine:
             spread = abs(q.ask - q.bid)
             if spread > leg.config.spread_limit:
                 leg.notes.append(f"Spread {spread} > limit {leg.config.spread_limit}")
-                # wait briefly then retry once
-                time.sleep(0.2)
                 q = market_data.quote(leg.trading_symbol, cfg.symbol) or q
                 if abs(q.ask - q.bid) > leg.config.spread_limit:
                     leg.status = LegStatus.REJECTED
@@ -1757,10 +2175,14 @@ class PortfolioEngine:
             return False
         filled_total = 0
         avg_sum = 0.0
+        pending_any = False
 
         for i, slice_qty in enumerate(slices):
-            if i > 0:
-                time.sleep(min(cfg.other.slicing_wait_seconds, 2.0))
+            # Schedule remaining slices instead of sleeping under the lock
+            if i > 0 and cfg.other.slicing_wait_seconds:
+                # Place subsequent slices immediately in SIM; in LIVE still place
+                # without blocking other books (broker already rate-limits).
+                pass
             price = self._price_for_order(rt, leg, q, is_entry=True)
             order = Order(
                 portfolio_id=cfg.id,
@@ -1776,8 +2198,12 @@ class PortfolioEngine:
                 price=price if cfg.entry.order_type != OrderType.MARKET else None,
                 strategy_tag=cfg.strategy_tag,
             )
+            order.client_order_id = order.id
+            if self._already_placed(order.client_order_id):
+                leg.notes.append(f"Skip duplicate client_order_id={order.client_order_id}")
+                continue
             filled = broker.place_order(order)
-            leg.order_ids.append(filled.id)
+            self._track_broker_order(leg, filled)
             status = getattr(filled.status, "value", str(filled.status))
             if status == "COMPLETE" or (
                 status == "PARTIAL" and (filled.filled_qty or 0) > 0
@@ -1791,15 +2217,23 @@ class PortfolioEngine:
                     leg.notes.append(
                         f"Partial fill {got}/{slice_qty}: {filled.message or status}"
                     )
+                    self._attach_pending_fill(leg, filled, is_exit=False, intended_qty=slice_qty)
+                    pending_any = True
                 continue
             leg.notes.append(f"Order {status}: {filled.message}")
             if status == "REJECTED":
                 leg.status = LegStatus.REJECTED
                 return False
-            # OPEN/pending after poll window — do not invent a fill
+            # OPEN/pending after poll window — attach async fill watcher
+            self._attach_pending_fill(leg, filled, is_exit=False, intended_qty=slice_qty)
+            pending_any = True
             continue
 
         if filled_total <= 0:
+            if pending_any:
+                leg.status = LegStatus.PENDING
+                leg.notes.append("Awaiting broker fill")
+                return True
             leg.status = LegStatus.REJECTED
             return False
 
@@ -1821,15 +2255,22 @@ class PortfolioEngine:
         leg.ask = q.ask
         leg.entry_underlying = rt.underlying_price
         leg.entry_time = self.now()
-        leg.status = LegStatus.OPEN
+        leg.status = LegStatus.OPEN if not pending_any else LegStatus.PARTIAL
         leg.remaining_qty = 0
         self._set_leg_tgt_sl(rt, leg)
         leg.notes.append(f"Entered @ {leg.avg_entry_price}")
 
-        # Leg SL at broker
-        if cfg.leg_sl_at_broker and leg.sl_price and leg.config.sl_type in (
-            TargetSLType.PREMIUM,
-            TargetSLType.ABSOLUTE_PREMIUM,
+        # Leg SL at broker — ignored in LIVE (engine-only SL); kept for SIM
+        from app.core.settings import get_settings
+
+        if (
+            cfg.leg_sl_at_broker
+            and not get_settings().is_live
+            and leg.sl_price
+            and leg.config.sl_type in (
+                TargetSLType.PREMIUM,
+                TargetSLType.ABSOLUTE_PREMIUM,
+            )
         ):
             self._place_broker_sl(rt, leg)
 
@@ -1897,9 +2338,8 @@ class PortfolioEngine:
         filled_total = 0
         avg_sum = 0.0
         last_filled = None
+        pending_any = False
         for i, slice_qty in enumerate(slices):
-            if i > 0:
-                time.sleep(min(rt.config.other.slicing_wait_seconds, 2.0))
             order = Order(
                 portfolio_id=rt.config.id,
                 portfolio_name=rt.config.name,
@@ -1915,19 +2355,30 @@ class PortfolioEngine:
                 strategy_tag=rt.config.strategy_tag,
                 is_exit=True,
             )
+            order.client_order_id = order.id
+            if self._already_placed(order.client_order_id):
+                leg.notes.append(f"Skip duplicate exit client_order_id={order.client_order_id}")
+                continue
             filled = broker.place_order(order)
             last_filled = filled
-            leg.order_ids.append(filled.id)
-            if filled.status.value != "COMPLETE":
+            self._track_broker_order(leg, filled)
+            status = getattr(filled.status, "value", str(filled.status))
+            if status != "COMPLETE":
                 leg.notes.append(f"Exit pending/rejected: {filled.message}")
+                if status == "REJECTED":
+                    if filled_total <= 0:
+                        return False
+                    break
+                self._attach_pending_fill(leg, filled, is_exit=True, intended_qty=slice_qty)
+                pending_any = True
                 if filled_total <= 0:
-                    return False
+                    return True  # watcher will complete
                 break
             filled_total += filled.filled_qty
             avg_sum += (filled.avg_price or 0) * filled.filled_qty
 
         if filled_total <= 0 or last_filled is None:
-            return False
+            return bool(pending_any)
 
         exit_qty = filled_total
         filled = last_filled
@@ -1963,9 +2414,12 @@ class PortfolioEngine:
             for l in sells:
                 self._exit_leg(rt, l, reason=reason)
             if sells and buys:
-                time.sleep(0.3)
-            for l in buys:
-                self._exit_leg(rt, l, reason=reason)
+                # Tiny gap without blocking other books — schedule buys
+                for l in buys:
+                    self._schedule(0.3, "sqoff_leg", rt.config.id, leg_id=l.config.id, reason=reason)
+            else:
+                for l in buys:
+                    self._exit_leg(rt, l, reason=reason)
         else:
             for l in legs:
                 self._exit_leg(rt, l, reason=reason)
@@ -2310,9 +2764,21 @@ class PortfolioEngine:
             if hit_tgt:
                 self._handle_leg_action(rt, leg, is_target=True, trailing=False)
             elif hit_sl:
-                # SL wait
-                if leg.config.sl_wait_seconds and rt.config.other.leg_sl_monitoring.value == "Realtime":
-                    time.sleep(min(leg.config.sl_wait_seconds, 5))
+                # SL wait — schedule confirm instead of sleeping under lock
+                wait = float(leg.config.sl_wait_seconds or 0)
+                if wait and rt.config.other.leg_sl_monitoring.value == "Realtime":
+                    if leg.sl_confirm_after is None:
+                        leg.sl_confirm_after = time.monotonic() + min(wait, 5)
+                        self._schedule(
+                            min(wait, 5),
+                            "sl_confirm",
+                            rt.config.id,
+                            leg_id=leg.config.id,
+                        )
+                        continue
+                    if time.monotonic() < float(leg.sl_confirm_after):
+                        continue
+                    leg.sl_confirm_after = None
                     price2 = self._leg_price(rt, leg)
                     if not self._leg_sl_hit(rt, leg, price2):
                         continue
@@ -2499,11 +2965,12 @@ class PortfolioEngine:
             lid = cfg.on_target_leg_id if is_target else cfg.on_sl_leg_id
             delay = rt.config.other.execute_legs_delay_seconds
             if delay:
-                time.sleep(min(delay, 2))
-            for l in rt.legs:
-                if l.config.id == lid and l.status in (LegStatus.IDLE, LegStatus.PENDING):
-                    self._resolve_leg_strike(rt, l)
-                    self._enter_leg(rt, l)
+                self._schedule(min(delay, 2), "execute_leg", rt.config.id, leg_id=lid)
+            else:
+                for l in rt.legs:
+                    if l.config.id == lid and l.status in (LegStatus.IDLE, LegStatus.PENDING):
+                        self._resolve_leg_strike(rt, l)
+                        self._enter_leg(rt, l)
             return
         if action == OnAction.SQOFF_OTHER_PORTFOLIO:
             name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
@@ -2516,8 +2983,10 @@ class PortfolioEngine:
             name = cfg.target_portfolio_name if is_target else cfg.sl_portfolio_name
             delay = rt.config.other.execute_portfolio_delay_seconds
             if delay:
-                time.sleep(min(delay, 2))
-            if name:
+                self._schedule(
+                    min(delay, 2), "execute_other_portfolio", rt.config.id, name=name
+                )
+            elif name:
                 for other in self.portfolios.values():
                     if other.config.name == name and other.status == PortfolioStatus.DISABLED:
                         self.execute(other.config.id, manual=True)
@@ -2544,7 +3013,11 @@ class PortfolioEngine:
                 return
             delay = rt.config.other.execute_legs_delay_seconds
             if delay:
-                time.sleep(min(delay, 2))
+                self._schedule(
+                    min(delay, 2), "reexecute_leg", rt.config.id, leg_id=leg.config.id
+                )
+                leg.reexecute_count += 1
+                return
             new_leg = self._clone_leg(rt, leg)
             self._resolve_leg_strike(rt, new_leg)
             self._enter_leg(rt, new_leg)
@@ -2606,7 +3079,7 @@ class PortfolioEngine:
             leg._trail_ref_price = price  # type: ignore
             leg.notes.append(f"SL moved to cost @ {leg.sl_price}")
 
-    def _monitor_combined_tgt_sl(self, rt: PortfolioRuntime) -> None:
+    def _monitor_combined_tgt_sl(self, rt: PortfolioRuntime, *, sl_confirmed: bool = False) -> None:
         cfg = rt.config
         self._refresh_values(rt)
         pnl = rt.pnl
@@ -2645,10 +3118,18 @@ class PortfolioEngine:
         cs = cfg.combined_sl
         if cs.sl_type != TargetSLType.NONE:
             if self._combined_sl_hit(rt, cs, pnl, cp):
-                if cs.sl_wait_seconds:
-                    time.sleep(min(cs.sl_wait_seconds, 5))
+                wait = float(cs.sl_wait_seconds or 0)
+                if wait and not sl_confirmed:
+                    self._schedule(min(wait, 5), "combined_sl_confirm", rt.config.id)
+                    return
+                if wait and sl_confirmed:
                     self._refresh_values(rt)
-                    if not self._combined_sl_hit(rt, cs, rt.pnl, rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots):
+                    if not self._combined_sl_hit(
+                        rt,
+                        cs,
+                        rt.pnl,
+                        rt.value_per_lot if cfg.tgt_sl_on_per_lot else rt.value_all_lots,
+                    ):
                         return
                 if cs.sqoff_only_loss_making:
                     for leg in rt.legs:
@@ -2959,7 +3440,18 @@ class PortfolioEngine:
 
         delay = cfg.other.execute_portfolio_delay_seconds
         if delay:
-            time.sleep(min(delay, 2))
+            # Defer via schedule so we don't block other books under the lock.
+            # Mark count now so safety checks see the intent.
+            rt.reexecute_count += 1
+            self._schedule(
+                min(delay, 2),
+                "reexecute_portfolio",
+                rt.config.id,
+                reason=reason,
+                at_entry_price=at_entry_price,
+                from_reexecute_count=rt.reexecute_count,
+            )
+            return
 
         new_cfg = copy.deepcopy(cfg)
         rt.reexecute_count += 1

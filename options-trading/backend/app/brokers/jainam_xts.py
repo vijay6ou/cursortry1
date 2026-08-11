@@ -842,6 +842,10 @@ class JainamBroker:
 
     def _place_single(self, order: Order, iid: int, wait_fill: bool = True) -> Order:
         """Place one gateway order. Does not hold the broker lock during HTTP."""
+        # Preserve stable client idempotency key before AppOrderID overwrite
+        if not order.client_order_id:
+            order.client_order_id = order.id
+        client_key = order.client_order_id
         try:
             result = self.client.place_order(
                 exchange_segment=EXCHANGE_SEGMENT.get(order.exchange, order.exchange.value),
@@ -852,7 +856,7 @@ class JainamBroker:
                 quantity=order.qty,
                 limit_price=order.price or 0,
                 stop_price=order.trigger_price or 0,
-                order_unique_identifier=order.id,
+                order_unique_identifier=client_key,
             )
         except JainamAPIError as exc:
             order.status = OrderStatus.REJECTED
@@ -870,10 +874,13 @@ class JainamBroker:
         order.message = f"Placed AppOrderID={app_id}"
         order.status = OrderStatus.OPEN
         if app_id:
+            order.app_order_id = str(app_id)
             order.id = str(app_id)
         order.updated_at = datetime.utcnow()
         with self._lock:
             self.orders[order.id] = order
+            if client_key:
+                self.orders[client_key] = order
 
         if not wait_fill:
             self.invalidate_positions_cache()
@@ -1011,6 +1018,36 @@ class JainamBroker:
                 order.status = OrderStatus.CANCELLED
                 order.updated_at = datetime.utcnow()
             return order
+
+    def get_order(self, order_id: str) -> Optional[Order]:
+        """Return local order; refresh fill status from Jainam history when still open."""
+        with self._lock:
+            order = self.orders.get(order_id)
+            if order is None:
+                for o in self.orders.values():
+                    if getattr(o, "client_order_id", None) == order_id or getattr(
+                        o, "app_order_id", None
+                    ) == order_id:
+                        order = o
+                        break
+        if order is None:
+            return None
+        if order.status in (
+            OrderStatus.COMPLETE,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELLED,
+        ):
+            return order
+        try:
+            hist = self.client.get_order_history(order.app_order_id or order.id)
+            self._apply_history(order, hist)
+            with self._lock:
+                self.orders[order.id] = order
+                if order.client_order_id:
+                    self.orders[order.client_order_id] = order
+        except Exception as exc:
+            logger.debug("get_order refresh %s: %s", order_id, exc)
+        return order
 
     def modify_to_market(self, order_id: str) -> Optional[Order]:
         with self._lock:
@@ -1604,6 +1641,12 @@ class JainamBroker:
             ),
         )
         placed = self.place_order(order, wait_fill=False)
+        try:
+            from app.engine.portfolio_engine import engine
+
+            engine.watch_orphan_order(placed)
+        except Exception:
+            pass
         return {
             "ok": placed.status != OrderStatus.REJECTED,
             "order": placed.model_dump(mode="json"),
@@ -1846,6 +1889,12 @@ class JainamBroker:
             is_exit=False,
         )
         placed = self.place_order(entry, wait_fill=False)
+        try:
+            from app.engine.portfolio_engine import engine
+
+            engine.watch_orphan_order(placed)
+        except Exception:
+            pass
         return {
             "ok": placed.status != OrderStatus.REJECTED,
             "exit": exit_res,

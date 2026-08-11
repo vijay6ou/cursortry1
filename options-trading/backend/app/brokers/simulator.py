@@ -204,6 +204,17 @@ class SimulatorBroker:
                 self._persist()
             return order
 
+    def get_order(self, order_id: str) -> Optional[Order]:
+        with self._lock:
+            order = self.orders.get(order_id)
+            if order is None:
+                for o in self.orders.values():
+                    if getattr(o, "client_order_id", None) == order_id or getattr(
+                        o, "app_order_id", None
+                    ) == order_id:
+                        return o
+            return order
+
     def modify_to_market(self, order_id: str) -> Optional[Order]:
         with self._lock:
             order = self.orders.get(order_id)

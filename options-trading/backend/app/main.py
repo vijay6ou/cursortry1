@@ -52,6 +52,12 @@ async def lifespan(app: FastAPI):
         )
     runtime.ensure_started()
     engine.start()
+    try:
+        from app.brokers.desk_health import start_keepalive
+
+        start_keepalive()
+    except Exception as exc:
+        logging.getLogger("options").warning("Desk keepalive failed to start: %s", exc)
     logging.getLogger("options").info(
         "Started in %s mode (base=%s) pin_gate=%s ssl_verify=%s",
         settings.trading_mode,
@@ -60,6 +66,12 @@ async def lifespan(app: FastAPI):
         not settings.jainam_disable_ssl_verify,
     )
     yield
+    try:
+        from app.brokers.desk_health import stop_keepalive
+
+        stop_keepalive()
+    except Exception:
+        pass
     engine.stop()
     try:
         runtime.market.stop()

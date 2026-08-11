@@ -635,7 +635,7 @@ def delete_strategy_tag(tag: str):
 def strategy_sqoff(tag: str):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready()
+        _require_interactive_emergency()
     done = engine.strategy_square_off(tag)
     return ApiResponse(message=f"Squared off {len(done)} portfolios", data=done)
 
@@ -794,6 +794,32 @@ def _require_live_ready() -> None:
         raise HTTPException(409, f"LIVE execution blocked: market feed is {detail}")
 
 
+def _require_interactive_emergency() -> None:
+    """Emergency SqOff / cancel: allow when interactive session is up even if feed degraded."""
+    settings = get_settings()
+    if not settings.is_live:
+        return
+    from app.brokers.jainam_xts import jainam_client
+
+    if not jainam_client.interactive_logged_in:
+        raise HTTPException(400, "Login to Jainam before LIVE emergency exit")
+
+
+@router.get("/broker/desk")
+def broker_desk():
+    """Operator desk health: ARMED/FROZEN, keepalive, repair, snapshot age."""
+    from app.brokers.runtime import broker_status as status_fn
+
+    status = status_fn()
+    return {
+        "ok": True,
+        **(status.get("desk") or {}),
+        "connection": status.get("connection"),
+        "connection_state": status.get("connection_state"),
+        "trading_mode": status.get("trading_mode"),
+    }
+
+
 @router.post("/portfolios/{pid}/execute")
 def execute_portfolio(pid: str):
     settings = get_settings()
@@ -816,7 +842,8 @@ def execute_portfolio_live(pid: str):
 def squareoff_portfolio(pid: str):
     settings = get_settings()
     if settings.is_live:
-        _require_live_ready()
+        # Emergency exit allowed when interactive is up even if market feed is degraded
+        _require_interactive_emergency()
     try:
         return engine.square_off(pid).model_dump(mode="json")
     except KeyError:
@@ -1169,6 +1196,10 @@ def quick_trade(req: QuickTradeRequest):
             if iid:
                 jainam_broker.register_instrument(tsym, int(iid))
             placed = jainam_broker.place_order(order, wait_fill=False)
+            try:
+                engine.watch_orphan_order(placed)
+            except Exception:
+                pass
             results.append(placed.model_dump(mode="json"))
 
         ok = all(str(r.get("status") or "").upper() != "REJECTED" for r in results)

@@ -450,3 +450,137 @@ def test_day_pnl_from_order_book_matched_fills():
     summary = broker.day_pnl_from_order_book()
     assert summary["realized_pnl"] == 520.0  # (20-12)*65
     assert summary["complete_orders"] == 2
+
+
+def test_emergency_sqoff_allows_degraded_feed(monkeypatch):
+    """Emergency SqOff needs interactive login only — not full LIVE feed."""
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import routes
+    from app.brokers.jainam_xts import jainam_client
+
+    settings = SimpleNamespace(is_live=True)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(jainam_client, "interactive_logged_in", True)
+    routes._require_interactive_emergency()  # must not raise
+
+    monkeypatch.setattr(jainam_client, "interactive_logged_in", False)
+    with pytest.raises(HTTPException) as exc:
+        routes._require_interactive_emergency()
+    assert exc.value.status_code == 400
+
+
+def test_desk_freeze_when_not_live(monkeypatch):
+    from app.brokers import desk_health
+
+    monkeypatch.setenv("TRADING_MODE", "LIVE")
+    from app.core.settings import reload_settings
+
+    reload_settings()
+    desk = desk_health.set_armed_from_connection("DEGRADED", "feed stale")
+    assert desk["frozen"] is True
+    assert desk["risk_mode"] == "FROZEN"
+    assert desk_health.is_live_armed() is False
+
+    desk2 = desk_health.set_armed_from_connection("LIVE", "ok")
+    assert desk2["armed"] is True
+    assert desk2["risk_mode"] == "ARMED"
+    assert desk_health.is_live_armed() is True
+
+
+def test_order_preserves_client_order_id_and_app_id():
+    from app.brokers.jainam_xts import JainamBroker
+    from app.core.enums import (
+        Exchange,
+        OptionType,
+        OrderStatus,
+        OrderType,
+        Product,
+        TransactionType,
+    )
+    from app.models.schemas import Order
+
+    broker = JainamBroker()
+    order = Order(
+        id="client-abc-123",
+        portfolio_id="p1",
+        portfolio_name="t",
+        leg_id=1,
+        exchange=Exchange.NSEFO,
+        trading_symbol="NIFTY24CE",
+        transaction=TransactionType.BUY,
+        option_type=OptionType.CE,
+        product=Product.NRML,
+        order_type=OrderType.MARKET,
+        qty=65,
+    )
+    order.client_order_id = order.id
+
+    def fake_place(**kwargs):
+        assert kwargs["order_unique_identifier"] == "client-abc-123"
+        return {"AppOrderID": 998877}
+
+    broker.client.place_order = fake_place
+    broker.client.get_order_history = lambda oid: [
+        {
+            "OrderStatus": "Filled",
+            "CumulativeQuantity": 65,
+            "OrderQuantity": 65,
+            "OrderAverageTradedPrice": 10.0,
+        }
+    ]
+    broker._update_position = lambda o: None
+    broker.invalidate_positions_cache = lambda: None
+    broker.register_instrument("NIFTY24CE", 111)
+
+    out = broker._place_single(order, 111, wait_fill=True)
+    assert out.client_order_id == "client-abc-123"
+    assert out.app_order_id == "998877"
+    assert out.id == "998877"
+    assert out.status == OrderStatus.COMPLETE
+
+
+def test_engine_schedules_instead_of_sleeping_on_sl_wait(monkeypatch):
+    from app.core.enums import LegStatus, PortfolioStatus, TargetSLType, TransactionType
+    from app.engine.portfolio_engine import PortfolioEngine
+    from app.models.schemas import LegConfig, LegRuntime, PortfolioConfig, PortfolioRuntime
+
+    eng = PortfolioEngine()
+    monkeypatch.setattr(eng, "_live_risk_armed", lambda: True)
+    cfg = PortfolioConfig(name="sl-wait", strategy_tag="DEFAULT")
+    leg_cfg = LegConfig(
+        id=1,
+        transaction=TransactionType.SELL,
+        option_type="CE",
+        lots=1,
+        sl_type=TargetSLType.PREMIUM,
+        sl_value="10",
+        sl_wait_seconds=2,
+    )
+    leg = LegRuntime(
+        config=leg_cfg,
+        status=LegStatus.OPEN,
+        avg_entry_price=100.0,
+        filled_qty=65,
+        qty=65,
+        sl_price=110.0,
+        ltp=115.0,
+        trading_symbol="NIFTY TEST CE",
+    )
+    rt = PortfolioRuntime(config=cfg, status=PortfolioStatus.ACTIVE, legs=[leg])
+    eng.portfolios[cfg.id] = rt
+    monkeypatch.setattr(eng, "_leg_price", lambda rt, leg: 115.0)
+    monkeypatch.setattr(eng, "_leg_target_hit", lambda *a, **k: False)
+    monkeypatch.setattr(eng, "_update_leg_profit_trail", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "_update_leg_sl_trail", lambda *a, **k: None)
+    called = {"exit": 0}
+    monkeypatch.setattr(
+        eng,
+        "_handle_leg_action",
+        lambda *a, **k: called.__setitem__("exit", called["exit"] + 1),
+    )
+    eng._monitor_leg_tgt_sl(rt, check_target=False, check_sl=True)
+    assert called["exit"] == 0
+    assert any(s.get("kind") == "sl_confirm" for s in eng._scheduled)
+    assert leg.sl_confirm_after is not None

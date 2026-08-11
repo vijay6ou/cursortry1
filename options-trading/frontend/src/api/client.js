@@ -234,6 +234,7 @@ export const api = {
   refreshMaster: () => req("/api/broker/refresh-master", { method: "POST" }),
   brokerPing: (repair = true) =>
     req(`/api/broker/ping?repair=${repair ? "true" : "false"}`),
+  brokerDesk: () => req("/api/broker/desk"),
   positionAction: (body) =>
     req("/api/positions/action", {
       method: "POST",

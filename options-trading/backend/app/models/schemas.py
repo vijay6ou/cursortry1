@@ -143,6 +143,11 @@ class LegRuntime(BaseModel):
     exit_time: Optional[datetime] = None
     order_ids: list[str] = Field(default_factory=list)
     sl_order_id: Optional[str] = None
+    # Durable AppOrderID ↔ leg mapping (survives restart via portfolio snapshot)
+    broker_orders: dict[str, str] = Field(default_factory=dict)  # client_order_id → app_order_id
+    pending_fills: list[dict] = Field(default_factory=list)
+    # Scheduled SL confirm (mono timestamp) — replaces sleep under lock
+    sl_confirm_after: Optional[float] = None
     notes: list[str] = Field(default_factory=list)
 
 
@@ -355,6 +360,9 @@ class PortfolioRuntime(BaseModel):
 
 class Order(BaseModel):
     id: str = Field(default_factory=_id)
+    # Stable client key sent as orderUniqueIdentifier; survives AppOrderID overwrite of id
+    client_order_id: Optional[str] = None
+    app_order_id: Optional[str] = None
     portfolio_id: str
     portfolio_name: str
     leg_id: int
