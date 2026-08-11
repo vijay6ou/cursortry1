@@ -15,6 +15,7 @@ export function PortfoliosPanel({
   isLive = false,
   connLive = false,
   busy = false,
+  dirtyPortfolioId = null,
   livePhrase = "I_UNDERSTAND_LIVE_ORDERS",
   loadPortfolio,
   refresh,
@@ -159,13 +160,17 @@ export function PortfoliosPanel({
                       <button
                         className="btn"
                         title={
-                          isLive && !connLive
+                          dirtyPortfolioId === p._id
+                            ? "Save or discard the open Builder draft before executing this portfolio"
+                            : isLive && !connLive
                             ? "LIVE execution blocked until the market feed is healthy"
                             : isLive
                               ? "Execute LIVE"
                               : "Execute"
                         }
-                        disabled={isLive && !connLive}
+                        disabled={
+                          dirtyPortfolioId === p._id || (isLive && !connLive)
+                        }
                         onClick={() => {
                           if (executePortfolio) {
                             executePortfolio(p._id, p._name);
@@ -194,11 +199,15 @@ export function PortfoliosPanel({
                       <button
                         className="btn"
                         title={
-                          isLive && !connLive
+                          dirtyPortfolioId === p._id
+                            ? "Save or discard the open Builder draft before re-executing this portfolio"
+                            : isLive && !connLive
                             ? "LIVE re-execution blocked until the market feed is healthy"
                             : "Re-execute: clones this portfolio and punches the copy — current book untouched"
                         }
-                        disabled={isLive && !connLive}
+                        disabled={
+                          dirtyPortfolioId === p._id || (isLive && !connLive)
+                        }
                         onClick={() =>
                           act(
                             () => api.reexecute(p._id, isLive ? livePhrase : undefined),

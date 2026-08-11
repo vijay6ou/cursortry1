@@ -2485,6 +2485,7 @@ export default function App({ onLock }) {
           isLive={!!broker?.is_live}
           connLive={connState === "LIVE"}
           busy={busy}
+          dirtyPortfolioId={hasUnsavedChanges ? selectedId : null}
           livePhrase={LIVE_PHRASE}
           loadPortfolio={loadPortfolio}
           refresh={refresh}
