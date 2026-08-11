@@ -1,0 +1,115 @@
+"""FastAPI application entrypoint."""
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+# Load .env BEFORE importing settings-dependent modules
+_env = Path(__file__).resolve().parents[1] / ".env"
+if _env.exists():
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(_env, override=True)
+    except ImportError:
+        pass
+
+# When deployment replaces the code/.env but keeps APEX_DATA_DIR, recover the
+# operator's last explicit mode choice. An actual environment variable remains
+# authoritative.
+if "TRADING_MODE" not in os.environ:
+    try:
+        from app.storage.dashboard_store import load_state
+
+        _saved_mode = (load_state("trading_mode", {}) or {}).get("mode")
+        if _saved_mode in ("SIM", "LIVE"):
+            os.environ["TRADING_MODE"] = _saved_mode
+    except Exception:
+        pass
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api import auth as auth_api
+from app.api.routes import router
+from app.brokers.runtime import runtime
+from app.core.settings import get_settings, reload_settings
+from app.engine.portfolio_engine import engine
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = reload_settings()
+    runtime.ensure_started()
+    engine.start()
+    logging.getLogger("options").info(
+        "Started in %s mode (base=%s) pin_gate=%s",
+        settings.trading_mode,
+        settings.jainam_base_url,
+        auth_api.auth_required(),
+    )
+    yield
+    engine.stop()
+    try:
+        runtime.market.stop()
+    except Exception:
+        pass
+
+
+app = FastAPI(
+    title="Advanced Options Strategy Execution",
+    description="Multi-leg options trading for NSE FO & BSE FO — Jainam XTS LIVE + Simulator",
+    version="1.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def dashboard_pin_gate(request: Request, call_next):
+    path = request.url.path
+    if path == "/health" or path.startswith("/api/auth/"):
+        return await call_next(request)
+    if path.startswith("/api/") and auth_api.auth_required():
+        token = auth_api.extract_token(
+            request, request.headers.get("authorization")
+        )
+        if auth_api.verify_token(token) is None:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Access code required"},
+            )
+    return await call_next(request)
+
+
+app.include_router(auth_api.router, prefix="/api")
+app.include_router(router, prefix="/api")
+
+
+@app.get("/health")
+def health():
+    s = get_settings()
+    return {
+        "status": "ok",
+        "module": "options-trading",
+        "trading_mode": s.trading_mode,
+        "exchanges": ["NSEFO", "BSEFO"],
+        "broker": "JAINAM_XTS" if s.is_live else "SIMULATOR",
+        "interactive_keys": s.interactive_ready(),
+        "market_keys": s.market_ready(),
+        "client_id_set": bool(s.jainam_client_id),
+        "auth_required": auth_api.auth_required(),
+    }
