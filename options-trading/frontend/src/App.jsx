@@ -1273,6 +1273,15 @@ export default function App({ onLock }) {
           ? "conn-degraded"
           : "conn-dead";
 
+  useEffect(() => {
+    const mode = broker?.is_live ? "LIVE" : "SIM";
+    document.documentElement.dataset.tradingMode = mode;
+    document.title =
+      mode === "LIVE"
+        ? "LIVE · Apex FO — Options Strategy Execution"
+        : "SIM · Apex FO — Options Strategy Execution";
+  }, [broker?.is_live]);
+
   const runPosAction = (p, action, valueOverride, extra = {}) => {
     const value =
       valueOverride ||
@@ -1388,7 +1397,7 @@ export default function App({ onLock }) {
   };
 
   return (
-    <div className="app">
+    <div className={`app ${broker?.is_live ? "app-live" : "app-sim"}`}>
       <div className="fail-toast-stack" aria-live="polite">
         {failToasts.map((t) => (
           <div key={t.id} className="fail-toast">
@@ -1406,6 +1415,18 @@ export default function App({ onLock }) {
         ))}
       </div>
       <div className="top-freeze">
+      <div
+        className={`mode-banner ${broker?.is_live ? "mode-banner-live" : "mode-banner-sim"}`}
+        role="status"
+        aria-live="polite"
+      >
+        <span>
+          <strong>{broker?.is_live ? "LIVE" : "SIMULATOR"}</strong>
+          {broker?.is_live
+            ? " · real money via Jainam — keep Feed LIVE before punching"
+            : " · paper book — no broker orders"}
+        </span>
+      </div>
       <header className="topbar">
         <div className="brand">
           <h1>
@@ -1414,11 +1435,15 @@ export default function App({ onLock }) {
           <p>Multi-leg options execution for NSE FO &amp; BSE FO</p>
         </div>
         <div className="top-actions">
-          <span className="pill">
-            Mode{" "}
-            <strong className={broker?.is_live ? "pnl-neg" : ""}>
-              {broker?.trading_mode || "…"}
-            </strong>
+          <span
+            className={`pill ${broker?.is_live ? "pill-mode-live" : "pill-mode-sim"}`}
+            title={
+              broker?.is_live
+                ? "LIVE mode — orders go to Jainam"
+                : "SIMULATOR mode — paper fills only"
+            }
+          >
+            Mode <strong>{broker?.trading_mode || "…"}</strong>
           </span>
           <span className={`pill conn-pill ${connClass}`} title={connDetail}>
             Feed{" "}
