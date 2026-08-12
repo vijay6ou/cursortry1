@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 
 def test_loss_kill_blocks_writable_and_clears(monkeypatch, tmp_path):
     import pytest
