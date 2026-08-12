@@ -71,7 +71,9 @@ class SimulatorBroker:
             # Order handling must remain available if persistence is temporarily down.
             pass
 
-    def place_order(self, order: Order) -> Order:
+    def place_order(self, order: Order, wait_fill: bool = True) -> Order:
+        """wait_fill accepted for API parity with LIVE broker (SIM fills immediately)."""
+        _ = wait_fill
         with self._lock:
             from app.market.qty_rules import infer_underlying, normalize_order_qty
 

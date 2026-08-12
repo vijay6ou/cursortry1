@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     dashboard_session_secret: Optional[str] = Field(
         default=None, alias="DASHBOARD_SESSION_SECRET"
     )
+    # Comma-separated origins for CORS (empty = localhost defaults). Never use * with credentials.
+    cors_allow_origins: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+        alias="CORS_ALLOW_ORIGINS",
+    )
+    # Comma-separated proxy IPs allowed to supply X-Forwarded-For for PIN rate limits
+    trusted_proxy_ips: str = Field(default="", alias="TRUSTED_PROXY_IPS")
 
     @property
     def is_live(self) -> bool:

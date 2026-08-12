@@ -1640,11 +1640,11 @@ export default function App({ onLock }) {
           {broker?.is_live ? (
             <HelpTip
               title="Stop LIVE"
-              how="Stops the live market feed, logs out Jainam, and switches the desk back to Simulator. Open LIVE positions at the broker are not flattened — square those off first if needed."
+              how="Flattens open engine books (or parks residuals as RecoveryRequired), logs out Jainam, then switches to Simulator. Soft stop refuses if broker risk remains; Force parks without SIM-managing LIVE legs."
               steps={[
-                "Feed returns to SIM paper prices",
-                "Mode pill becomes SIM",
-                "Use Go LIVE + Login again when ready",
+                "Attempts square-off of open books",
+                "Refuses if NetWise/engine residual unless you Force",
+                "Mode pill becomes SIM — never fake-manages LIVE risk",
               ]}
             >
               <button
@@ -1652,18 +1652,41 @@ export default function App({ onLock }) {
                 onClick={() => {
                   if (
                     !confirmDesk(
-                      "Stop LIVE?\n\nThis logs out Jainam and switches to Simulator.\nOpen broker positions are NOT flattened."
+                      "Stop LIVE?\n\nWill flatten open books, verify residual risk, then logout Jainam and switch to Simulator."
                     )
                   ) {
                     return;
                   }
                   act(
                     async () => {
-                      const r = await api.brokerStop();
-                      const p = await api.brokerPing(false).catch(() => null);
-                      if (p) setConn(p);
-                      await refresh();
-                      return r;
+                      try {
+                        const r = await api.brokerStop(false);
+                        const p = await api.brokerPing(false).catch(() => null);
+                        if (p) setConn(p);
+                        await refresh();
+                        return r;
+                      } catch (e) {
+                        const msg = String(e?.message || e || "");
+                        if (
+                          msg.includes("residual") ||
+                          msg.includes("409") ||
+                          msg.includes("Refuse")
+                        ) {
+                          if (
+                            !confirmDesk(
+                              `${msg}\n\nForce Stop LIVE anyway?\nOpen books will be parked as RecoveryRequired — SIM will NOT manage them.`
+                            )
+                          ) {
+                            throw e;
+                          }
+                          const r = await api.brokerStop(true);
+                          const p = await api.brokerPing(false).catch(() => null);
+                          if (p) setConn(p);
+                          await refresh();
+                          return r;
+                        }
+                        throw e;
+                      }
                     },
                     "LIVE stopped — back on Simulator",
                     { kind: "mode", details: { mode: "SIM", action: "stop" } }
@@ -1693,7 +1716,7 @@ export default function App({ onLock }) {
           )}
           <HelpTip
             title="Halt API"
-            how="Stops the backend process after logout. If the host service has Restart enabled, it may come back automatically — use Stop LIVE for a soft disarm instead."
+            how="Flattens/parks LIVE risk like Stop LIVE, then stops the backend process. Prefer Stop LIVE for a soft disarm. systemd Restart may bring the API back."
           >
             <button
               className="btn btn-danger"
@@ -1701,16 +1724,38 @@ export default function App({ onLock }) {
               onClick={() => {
                 if (
                   !confirmDesk(
-                    "Halt the API process?\n\nTrading stops until the service is started again (systemd may auto-restart)."
+                    "Halt the API process?\n\nFlattens LIVE risk first, then stops the process (systemd may auto-restart)."
                   )
                 ) {
                   return;
                 }
                 act(
                   async () => {
-                    const r = await api.systemShutdown();
-                    setTimeout(() => onLock?.(), 500);
-                    return r;
+                    try {
+                      const r = await api.systemShutdown(false);
+                      setTimeout(() => onLock?.(), 500);
+                      return r;
+                    } catch (e) {
+                      const msg = String(e?.message || e || "");
+                      if (
+                        msg.includes("residual") ||
+                        msg.includes("409") ||
+                        msg.includes("Refuse") ||
+                        msg.includes("Halt refused")
+                      ) {
+                        if (
+                          !confirmDesk(
+                            `${msg}\n\nForce Halt anyway? Residual books park as RecoveryRequired.`
+                          )
+                        ) {
+                          throw e;
+                        }
+                        const r = await api.systemShutdown(true);
+                        setTimeout(() => onLock?.(), 500);
+                        return r;
+                      }
+                      throw e;
+                    }
                   },
                   "API halt requested",
                   { kind: "system", details: { action: "shutdown" } }

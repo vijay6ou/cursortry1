@@ -63,17 +63,27 @@ class Runtime:
                     except JainamAPIError as exc:
                         logger.error(
                             "Jainam LIVE login failed (%s). "
-                            "Orders blocked until login works; using simulator market feed.",
+                            "Orders blocked until login works — keeping Jainam broker + live feed stopped "
+                            "(no SIM price/broker mix).",
                             exc,
                         )
-                        self.market = sim_feed_mod.market_data
-                        sim_feed_mod.market_data.start()
+                        # Do NOT pair Jainam broker with simulator prices (audit latent trap).
+                        self.broker = jainam_broker
+                        self.market = live_market
+                        try:
+                            live_market.stop()
+                        except Exception:
+                            pass
                         self._started = True
                         return
                 except Exception as exc:
                     logger.error("LIVE startup error: %s", exc)
-                    self.market = sim_feed_mod.market_data
-                    sim_feed_mod.market_data.start()
+                    self.broker = jainam_broker
+                    self.market = live_market
+                    try:
+                        live_market.stop()
+                    except Exception:
+                        pass
                     self._started = True
                     return
             else:

@@ -35,8 +35,9 @@ supervised soak has passed. Until then: **supervised LIVE only**.
 ### 3. Restart reconcile (exists — tighten)
 - [x] Symbol/qty NetWise reconcile → `RecoveryRequired`
 - [x] Durable broker AppOrderID ↔ leg mapping persisted
-- [x] Idempotency key on every LIVE place (no double punch after retry)
+- [x] Idempotency key on every LIVE place (no double punch after retry) — deterministic `(portfolio,leg,intent,slice,gen)`, persisted before HTTP
 - [x] Ambiguous matches stay parked (no silent auto-exit)
+- [x] Stop LIVE / Halt flatten-or-refuse (force parks RecoveryRequired; never SIM-manage LIVE legs)
 
 ### 4. Fill truth
 - [x] Engine path polls history ~4s
@@ -48,6 +49,7 @@ supervised soak has passed. Until then: **supervised LIVE only**.
 - [x] Monitor ticks per portfolio lock (partial)
 - [x] Entry/exit/SL delays are scheduled state transitions (no `time.sleep` in locked path)
 - [x] One slow square-off cannot stall other books' risk checks
+- [x] LIVE place uses `wait_fill=False` + fill watchers; broker I/O releases engine RLock
 
 ### 6. Operator visibility
 - [x] Deploy commit / history banner

@@ -251,9 +251,11 @@ def test_broker_stop_logs_out_and_returns_to_sim(monkeypatch, tmp_path):
     from app.api import routes
     from app.brokers import runtime as runtime_module
     from app.brokers.jainam_xts import jainam_client
+    from app.core.settings import reload_settings
     from app.market import live_feed
 
-    calls = {"logout": 0, "stop": 0, "started": []}
+    reload_settings()
+    calls = {"logout": 0, "stop": 0, "started": [], "disarm": 0}
 
     monkeypatch.setattr(
         jainam_client, "logout", lambda: calls.__setitem__("logout", calls["logout"] + 1)
@@ -269,6 +271,14 @@ def test_broker_stop_logs_out_and_returns_to_sim(monkeypatch, tmp_path):
         lambda do_login=True: calls["started"].append(do_login),
     )
     monkeypatch.setattr(
+        routes.engine,
+        "disarm_live",
+        lambda force=False: (
+            calls.__setitem__("disarm", calls["disarm"] + 1)
+            or {"ok": True, "flattened": [], "parked": [], "residual_engine": [], "residual_broker": []}
+        ),
+    )
+    monkeypatch.setattr(
         routes,
         "broker_status",
         lambda: {
@@ -282,9 +292,76 @@ def test_broker_stop_logs_out_and_returns_to_sim(monkeypatch, tmp_path):
     assert result["ok"] is True
     assert result["trading_mode"] == "SIM"
     assert result["disarmed"] is True
+    assert calls["disarm"] == 1
     assert calls["logout"] == 1
     assert calls["stop"] == 1
     assert calls["started"] == [False]
+
+
+def test_broker_stop_refuses_residual_without_force(monkeypatch, tmp_path):
+    import pytest
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("APEX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADING_MODE", "LIVE")
+
+    from app.api import routes
+    from app.core.settings import reload_settings
+
+    reload_settings()
+    monkeypatch.setattr(
+        routes.engine,
+        "disarm_live",
+        lambda force=False: {
+            "ok": False,
+            "detail": "Refuse Stop LIVE: open risk remains",
+            "residual_engine": [{"portfolio_id": "x"}],
+            "residual_broker": [],
+        },
+    )
+    with pytest.raises(HTTPException) as exc:
+        routes.broker_stop(force=False)
+    assert exc.value.status_code == 409
+
+
+def test_deterministic_client_order_id_stable():
+    from app.engine.order_ids import make_client_order_id
+
+    a = make_client_order_id(
+        portfolio_id="p1", leg_id=2, intent="entry", slice_idx=0, generation=0
+    )
+    b = make_client_order_id(
+        portfolio_id="p1", leg_id=2, intent="entry", slice_idx=0, generation=0
+    )
+    c = make_client_order_id(
+        portfolio_id="p1", leg_id=2, intent="entry", slice_idx=1, generation=0
+    )
+    assert a == b
+    assert a != c
+    assert len(a) <= 20
+
+
+def test_logout_revokes_session_token():
+    from app.api import auth as auth_api
+
+    token, _exp = auth_api.issue_token(ttl=3600)
+    assert auth_api.verify_token(token) is not None
+    auth_api.revoke_token(token)
+    assert auth_api.verify_token(token) is None
+
+
+def test_xff_ignored_from_untrusted_peer():
+    from types import SimpleNamespace
+
+    from app.api import auth as auth_api
+
+    class Req:
+        def __init__(self):
+            self.headers = {"x-forwarded-for": "9.9.9.9"}
+            self.client = SimpleNamespace(host="203.0.113.10")
+
+    # Untrusted peer → use peer IP, not spoofed XFF
+    assert auth_api.client_key(Req()) == "203.0.113.10"
 
 
 def test_mark_completed_blocked_in_live_with_open_risk(monkeypatch):

@@ -349,6 +349,165 @@ class PortfolioEngine:
                 self.persist()
         return rt
 
+    def disarm_live(self, *, force: bool = False) -> dict:
+        """Flatten (or park) LIVE risk before handing the desk to SIM.
+
+        Refuse soft stop while engine-open legs or Jainam NetWise residuals remain,
+        unless force=True — then park books as RecoveryRequired so SIM never
+        "manages" real broker risk.
+        """
+        from app.core.settings import get_settings
+
+        if not get_settings().is_live:
+            return {"ok": True, "skipped": "not_live", "flattened": [], "parked": [], "residual": []}
+
+        flattened: list[str] = []
+        parked: list[str] = []
+        with self._lock:
+            targets = [
+                rt
+                for rt in self.portfolios.values()
+                if rt.status
+                in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                    PortfolioStatus.WAITING_REENTRY,
+                    PortfolioStatus.RECOVERY_REQUIRED,
+                )
+                or any(l.status in self._OPENISH for l in rt.legs)
+            ]
+            for rt in targets:
+                try:
+                    self._square_off_portfolio(rt, "Disarm LIVE")
+                    flattened.append(rt.config.id)
+                except Exception as exc:
+                    logger.exception("disarm flatten %s: %s", rt.config.id, exc)
+                    self._note(rt, f"Disarm flatten failed: {exc}", level="err")
+
+        residual_engine: list[dict] = []
+        with self._lock:
+            for rt in self.portfolios.values():
+                open_legs = [
+                    {
+                        "leg_id": l.config.id,
+                        "symbol": l.trading_symbol,
+                        "qty": int(l.filled_qty or 0),
+                        "status": l.status.value if hasattr(l.status, "value") else str(l.status),
+                    }
+                    for l in rt.legs
+                    if l.status in self._OPENISH and int(l.filled_qty or 0) > 0
+                ]
+                if open_legs or rt.status in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                    PortfolioStatus.WAITING_REENTRY,
+                ):
+                    rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                    self._note(
+                        rt,
+                        "Parked RecoveryRequired on Stop LIVE — will not SIM-manage",
+                        level="warn",
+                        kind="park",
+                    )
+                    parked.append(rt.config.id)
+                    residual_engine.extend(
+                        {"portfolio_id": rt.config.id, "portfolio_name": rt.config.name, **leg}
+                        for leg in open_legs
+                    )
+            self.persist()
+
+        residual_broker: list[dict] = []
+        tracked_symbols: set[str] = set()
+        with self._lock:
+            for rt in self.portfolios.values():
+                for leg in rt.legs:
+                    if leg.trading_symbol and (
+                        leg.status in self._OPENISH
+                        or int(leg.filled_qty or 0) > 0
+                        or rt.config.id in flattened
+                        or rt.config.id in parked
+                    ):
+                        tracked_symbols.add(str(leg.trading_symbol))
+        try:
+            from app.brokers.jainam_xts import jainam_broker
+
+            for pos in jainam_broker.list_positions() or []:
+                qty = int(getattr(pos, "qty", 0) or 0)
+                sym = str(getattr(pos, "trading_symbol", "") or "")
+                # Only engine-tracked symbols block Stop LIVE (ignore unrelated account risk)
+                if qty != 0 and sym in tracked_symbols:
+                    residual_broker.append(
+                        {
+                            "trading_symbol": sym,
+                            "qty": qty,
+                            "portfolio_id": getattr(pos, "portfolio_id", None),
+                        }
+                    )
+        except Exception as exc:
+            residual_broker.append({"error": str(exc)})
+
+        has_residual = bool(residual_engine or residual_broker)
+        if has_residual and not force:
+            try:
+                from app.engine.activity import record_event
+
+                record_event(
+                    level="err",
+                    kind="disarm",
+                    text="Stop LIVE refused — residual risk still open",
+                    details={
+                        "residual_engine": residual_engine,
+                        "residual_broker": residual_broker,
+                        "flattened": flattened,
+                        "parked": parked,
+                    },
+                )
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "detail": (
+                    "Refuse Stop LIVE: open risk remains. Flatten manually or pass force=true "
+                    "(force parks books as RecoveryRequired — does NOT leave SIM managing LIVE legs)."
+                ),
+                "flattened": flattened,
+                "parked": parked,
+                "residual_engine": residual_engine,
+                "residual_broker": residual_broker,
+            }
+
+        try:
+            from app.engine.activity import record_event
+
+            record_event(
+                level="warn" if has_residual else "ok",
+                kind="disarm",
+                text=(
+                    "Stop LIVE with residual risk — books parked RecoveryRequired"
+                    if has_residual
+                    else "Stop LIVE — books flattened, desk clear to SIM"
+                ),
+                details={
+                    "force": force,
+                    "flattened": flattened,
+                    "parked": parked,
+                    "residual_engine": residual_engine,
+                    "residual_broker": residual_broker,
+                },
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "flattened": flattened,
+            "parked": parked,
+            "residual_engine": residual_engine,
+            "residual_broker": residual_broker,
+            "forced": force and has_residual,
+        }
+
     def persist(self) -> None:
         """Write all portfolio configs + status to disk."""
         try:
@@ -1466,7 +1625,94 @@ class PortfolioEngine:
             leg.order_ids.append(str(oid))
 
     def _already_placed(self, client_key: str) -> bool:
-        return bool(client_key and client_key in self._client_order_index)
+        if not client_key:
+            return False
+        mapped = self._client_order_index.get(client_key)
+        if mapped and mapped not in ("PENDING", "pending"):
+            return True
+        return False
+
+    def _call_without_engine_lock(self, fn, *args, **kwargs):
+        """Run broker I/O without holding the engine RLock (CPython RLock)."""
+        depth = 0
+        while getattr(self._lock, "_is_owned", lambda: False)():
+            self._lock.release()
+            depth += 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for _ in range(depth):
+                self._lock.acquire()
+
+    def _submit_broker_order(
+        self,
+        rt: PortfolioRuntime,
+        leg: LegRuntime,
+        order: Order,
+        *,
+        intent: str,
+        slice_idx: int = 0,
+    ) -> Order:
+        """Place with deterministic idempotency key; LIVE never blocks on fill under the lock."""
+        from app.core.settings import get_settings
+        from app.engine.order_ids import make_client_order_id
+
+        gen = int(getattr(leg, "order_generation", 0) or 0)
+        client_key = make_client_order_id(
+            portfolio_id=rt.config.id,
+            leg_id=int(leg.config.id),
+            intent=intent,
+            slice_idx=slice_idx,
+            generation=gen,
+        )
+        order.client_order_id = client_key
+        order.id = client_key
+
+        existing = self._client_order_index.get(client_key)
+        if existing and existing not in ("PENDING", "pending"):
+            try:
+                prior = self._call_without_engine_lock(broker.get_order, str(existing))
+                if prior is not None:
+                    leg.notes.append(f"Idempotent reuse {client_key}→{existing}")
+                    return prior
+            except Exception:
+                pass
+            leg.notes.append(f"Skip duplicate client_order_id={client_key}→{existing}")
+            order.status = __import__(
+                "app.core.enums", fromlist=["OrderStatus"]
+            ).OrderStatus.OPEN
+            order.app_order_id = str(existing)
+            order.id = str(existing)
+            order.message = "Duplicate suppressed — prior AppOrderID"
+            return order
+
+        # Persist intent key before network call so crash/retry keeps the same key
+        leg.broker_orders[client_key] = "PENDING"
+        self._client_order_index[client_key] = "PENDING"
+        try:
+            self.persist()
+        except Exception:
+            pass
+
+        is_live = bool(get_settings().is_live)
+        def _place():
+            try:
+                return broker.place_order(order, wait_fill=not is_live)
+            except TypeError:
+                return broker.place_order(order)
+
+        filled = self._call_without_engine_lock(_place)
+        self._track_broker_order(leg, filled)
+        if filled.app_order_id or (
+            filled.client_order_id and filled.id != filled.client_order_id
+        ):
+            app_id = filled.app_order_id or filled.id
+            leg.broker_orders[client_key] = str(app_id)
+            self._client_order_index[client_key] = str(app_id)
+        elif getattr(filled.status, "value", str(filled.status)) == "REJECTED":
+            leg.broker_orders.pop(client_key, None)
+            self._client_order_index.pop(client_key, None)
+        return filled
 
     def _attach_pending_fill(
         self,
@@ -1534,9 +1780,31 @@ class PortfolioEngine:
                     if not item.get("is_exit") and (leg.filled_qty or 0) <= 0:
                         leg.status = LegStatus.REJECTED
                     continue
-                # Still OPEN — keep watching (abandon after 10 min)
+                # Still OPEN — escalate after 10 min (never silent drop)
                 if time.monotonic() - float(item.get("since") or time.monotonic()) > 600:
-                    leg.notes.append(f"Abandoned pending fill {oid} after 10m")
+                    leg.notes.append(f"Fill watcher timeout {oid} after 10m — parked")
+                    rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                    try:
+                        from app.engine.activity import record_event
+
+                        record_event(
+                            level="err",
+                            kind="fill_timeout",
+                            text=(
+                                f"Fill watcher timeout for {oid} on {rt.config.name} "
+                                f"leg {leg.config.id} — RecoveryRequired"
+                            ),
+                            details={
+                                "portfolio_id": rt.config.id,
+                                "leg_id": leg.config.id,
+                                "order_id": oid,
+                                "symbol": leg.trading_symbol,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    # Keep watching — do not drop; operator/reconcile must resolve
+                    remaining.append(item)
                     continue
                 remaining.append(item)
             leg.pending_fills = remaining
@@ -1747,6 +2015,38 @@ class PortfolioEngine:
                     and started.time() >= cfg.sqoff_time
                 )
                 if not positional_hold and not after_hours_entry:
+                    # Under FROZEN: only flatten if interactive session is up; else park+alert
+                    if not armed:
+                        try:
+                            from app.brokers.desk_health import interactive_ok_for_emergency
+
+                            can_exit = interactive_ok_for_emergency()
+                        except Exception:
+                            can_exit = False
+                        if not can_exit:
+                            if rt.status != PortfolioStatus.RECOVERY_REQUIRED:
+                                rt.status = PortfolioStatus.RECOVERY_REQUIRED
+                                self._note(
+                                    rt,
+                                    "SqOff time while FROZEN and interactive down — parked",
+                                    level="err",
+                                    kind="park",
+                                )
+                                try:
+                                    from app.engine.activity import record_event
+
+                                    record_event(
+                                        level="err",
+                                        kind="sqoff_blocked",
+                                        text=(
+                                            f"EOD SqOff blocked for {rt.config.name} — "
+                                            "desk FROZEN, no interactive session"
+                                        ),
+                                        details={"portfolio_id": rt.config.id},
+                                    )
+                                except Exception:
+                                    pass
+                            return
                     self._square_off_portfolio(rt, "SqOff Time")
                     return
 
@@ -2198,12 +2498,9 @@ class PortfolioEngine:
                 price=price if cfg.entry.order_type != OrderType.MARKET else None,
                 strategy_tag=cfg.strategy_tag,
             )
-            order.client_order_id = order.id
-            if self._already_placed(order.client_order_id):
-                leg.notes.append(f"Skip duplicate client_order_id={order.client_order_id}")
-                continue
-            filled = broker.place_order(order)
-            self._track_broker_order(leg, filled)
+            filled = self._submit_broker_order(
+                rt, leg, order, intent="entry", slice_idx=i
+            )
             status = getattr(filled.status, "value", str(filled.status))
             if status == "COMPLETE" or (
                 status == "PARTIAL" and (filled.filled_qty or 0) > 0
@@ -2355,13 +2652,10 @@ class PortfolioEngine:
                 strategy_tag=rt.config.strategy_tag,
                 is_exit=True,
             )
-            order.client_order_id = order.id
-            if self._already_placed(order.client_order_id):
-                leg.notes.append(f"Skip duplicate exit client_order_id={order.client_order_id}")
-                continue
-            filled = broker.place_order(order)
+            filled = self._submit_broker_order(
+                rt, leg, order, intent="exit", slice_idx=i
+            )
             last_filled = filled
-            self._track_broker_order(leg, filled)
             status = getattr(filled.status, "value", str(filled.status))
             if status != "COMPLETE":
                 leg.notes.append(f"Exit pending/rejected: {filled.message}")
@@ -3009,7 +3303,7 @@ class PortfolioEngine:
                 max_count = int(name)
             if max_count and leg.reexecute_count >= max_count:
                 return
-            if not self._leg_reexec_safety(leg):
+            if not self._leg_reexec_safety(rt, leg):
                 return
             delay = rt.config.other.execute_legs_delay_seconds
             if delay:
@@ -3479,6 +3773,7 @@ class PortfolioEngine:
         cfg.idle = False
         new_leg = LegRuntime(config=cfg, status=LegStatus.PENDING)
         new_leg.parent_leg_id = leg.config.id
+        new_leg.order_generation = int(getattr(leg, "order_generation", 0) or 0) + 1
         leg.linked_leg_ids.append(new_id)
         new_leg.linked_leg_ids = list(set(leg.linked_leg_ids + [leg.config.id]))
         if same_strike:
@@ -3495,11 +3790,15 @@ class PortfolioEngine:
                 return l
         return None
 
-    def _leg_reexec_safety(self, leg: LegRuntime) -> bool:
+    def _leg_reexec_safety(self, rt: PortfolioRuntime, leg: LegRuntime) -> bool:
         if not leg.entry_time:
             return True
-        # use portfolio setting via parent — approximate 3s
-        return (self.now() - leg.entry_time).total_seconds() >= 3
+        need = float(
+            getattr(rt.config.other, "leg_reexec_safety_seconds", None)
+            or getattr(rt.config, "leg_reexec_safety_seconds", None)
+            or 3
+        )
+        return (self.now() - leg.entry_time).total_seconds() >= need
 
     def _underlying_price(self, cfg: PortfolioConfig) -> float:
         if cfg.underlying == UnderlyingType.FUTURE:

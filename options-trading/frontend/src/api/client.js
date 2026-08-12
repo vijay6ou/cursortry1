@@ -226,8 +226,12 @@ export const api = {
     }),
   brokerLogin: () => req("/api/broker/login", { method: "POST" }),
   brokerLogout: () => req("/api/broker/logout", { method: "POST" }),
-  brokerStop: () => req("/api/broker/stop", { method: "POST" }),
-  systemShutdown: () => req("/api/system/shutdown", { method: "POST" }),
+  brokerStop: (force = false) =>
+    req(`/api/broker/stop?force=${force ? "true" : "false"}`, { method: "POST" }),
+  systemShutdown: (force = false) =>
+    req(`/api/system/shutdown?force=${force ? "true" : "false"}`, {
+      method: "POST",
+    }),
   brokerBalance: () => req("/api/broker/balance"),
   brokerDayPnl: () => req("/api/broker/day-pnl"),
   systemVersion: () => req("/api/system/version"),

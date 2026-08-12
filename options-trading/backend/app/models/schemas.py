@@ -146,6 +146,8 @@ class LegRuntime(BaseModel):
     # Durable AppOrderID ↔ leg mapping (survives restart via portfolio snapshot)
     broker_orders: dict[str, str] = Field(default_factory=dict)  # client_order_id → app_order_id
     pending_fills: list[dict] = Field(default_factory=list)
+    # Bumped when a new trading intent starts (re-entry / re-exec) — keeps idempotency keys stable
+    order_generation: int = 0
     # Scheduled SL confirm (mono timestamp) — replaces sleep under lock
     sl_confirm_after: Optional[float] = None
     notes: list[str] = Field(default_factory=list)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 from typing import Optional
 
@@ -16,10 +17,12 @@ from app.core.settings import get_settings
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 COOKIE_NAME = "apex_fo_session"
-_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+_TOKEN_TTL_SECONDS = 60 * 60 * 12  # 12 hours (was 7 days)
 _MAX_ATTEMPTS = 8
 _LOCK_SECONDS = 60
 _attempts: dict[str, list[float]] = {}
+_revoked: dict[str, float] = {}  # nonce → revoke expiry
+_revoked_lock = threading.Lock()
 
 
 class PinLoginRequest(BaseModel):
@@ -56,12 +59,36 @@ def issue_token(ttl: int = _TOKEN_TTL_SECONDS) -> tuple[str, float]:
     return f"{payload}.{sig}", expires_at
 
 
+def _purge_revoked() -> None:
+    now = time.time()
+    with _revoked_lock:
+        dead = [n for n, exp in _revoked.items() if exp <= now]
+        for n in dead:
+            _revoked.pop(n, None)
+
+
+def revoke_token(token: Optional[str]) -> None:
+    if not token or token.count(".") != 2:
+        return
+    exp_s, nonce, _sig = token.split(".", 2)
+    try:
+        exp = float(exp_s)
+    except ValueError:
+        return
+    with _revoked_lock:
+        _revoked[nonce] = max(exp, time.time())
+    _purge_revoked()
+
+
 def verify_token(token: Optional[str]) -> Optional[float]:
     if not token or token.count(".") != 2:
         return None
     exp_s, nonce, sig = token.split(".", 2)
     if not exp_s.isdigit() or not nonce:
         return None
+    with _revoked_lock:
+        if nonce in _revoked:
+            return None
     payload = f"{exp_s}.{nonce}"
     expected = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
@@ -79,10 +106,19 @@ def extract_token(request: Request, authorization: Optional[str] = None) -> Opti
 
 
 def client_key(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Rate-limit key. Only trust X-Forwarded-For when peer is a configured proxy."""
+    peer = request.client.host if request.client else "unknown"
+    s = get_settings()
+    trusted = {
+        x.strip()
+        for x in (getattr(s, "trusted_proxy_ips", None) or "").split(",")
+        if x.strip()
+    }
+    if peer in trusted or peer in ("127.0.0.1", "::1"):
+        fwd = request.headers.get("x-forwarded-for")
+        if fwd:
+            return fwd.split(",")[0].strip()
+    return peer
 
 
 def _locked_until(key: str) -> float:
@@ -159,6 +195,12 @@ def login(body: PinLoginRequest, request: Request, response: Response):
 
 
 @router.post("/logout")
-def logout(response: Response):
+def logout(
+    request: Request,
+    response: Response,
+    authorization: Optional[str] = Header(default=None),
+):
+    token = extract_token(request, authorization)
+    revoke_token(token)
     response.delete_cookie(COOKIE_NAME, path="/")
-    return {"ok": True}
+    return {"ok": True, "revoked": bool(token)}

@@ -170,11 +170,22 @@ def broker_logout():
 
 
 @router.post("/broker/stop")
-def broker_stop():
-    """Fully disarm LIVE: stop feed, logout Jainam, switch to SIM and start paper feed."""
+def broker_stop(force: bool = False):
+    """Disarm LIVE: flatten (or park) risk, logout Jainam, switch to SIM.
+
+    Soft stop (force=false) refuses if residual engine/broker risk remains.
+    force=true parks open books as RecoveryRequired so SIM never manages LIVE legs.
+    """
     from app.brokers.jainam_xts import jainam_client
     from app.brokers.runtime import runtime
     from app.market.live_feed import live_market
+
+    settings = get_settings()
+    disarm = {"ok": True, "skipped": "not_live"}
+    if settings.is_live:
+        disarm = engine.disarm_live(force=force)
+        if not disarm.get("ok"):
+            raise HTTPException(409, disarm.get("detail") or "Stop LIVE refused — residual risk")
 
     try:
         live_market.stop()
@@ -196,23 +207,40 @@ def broker_stop():
         record_event(
             level="ok",
             kind="mode",
-            text="Stopped LIVE — logged out Jainam, back to Simulator",
-            details={"mode": "SIM", "broker": status},
+            text="Stopped LIVE — flattened/parked, logged out Jainam, back to Simulator",
+            details={"mode": "SIM", "disarm": disarm, "broker": status},
         )
     except Exception:
         pass
-    return {"ok": True, "trading_mode": "SIM", "disarmed": True, **status}
+    return {
+        "ok": True,
+        "trading_mode": "SIM",
+        "disarmed": True,
+        "disarm": disarm,
+        **status,
+    }
 
 
 @router.post("/system/shutdown")
-def system_shutdown():
-    """Stop the API process after the response (systemd may restart the unit)."""
+def system_shutdown(force: bool = False):
+    """Stop the API process after disarming LIVE risk (systemd may restart the unit)."""
     import os
     import signal
     import threading
 
     from app.brokers.jainam_xts import jainam_client
     from app.market.live_feed import live_market
+
+    settings = get_settings()
+    disarm = {"ok": True, "skipped": "not_live"}
+    if settings.is_live:
+        disarm = engine.disarm_live(force=force)
+        if not disarm.get("ok"):
+            raise HTTPException(
+                409,
+                disarm.get("detail")
+                or "Halt refused — residual LIVE risk (flatten or force=true)",
+            )
 
     try:
         live_market.stop()
@@ -233,6 +261,7 @@ def system_shutdown():
     return {
         "ok": True,
         "halting": True,
+        "disarm": disarm,
         "note": "API process stopping; if systemd Restart= is set the service may come back",
     }
 
