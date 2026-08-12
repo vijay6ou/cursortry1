@@ -854,6 +854,8 @@ def broker_desk():
         "connection": status.get("connection"),
         "connection_state": status.get("connection_state"),
         "trading_mode": status.get("trading_mode"),
+        "persist_frozen": bool(getattr(engine, "_persist_frozen", False)),
+        "persist_error": getattr(engine, "_persist_error", None),
     }
 
 
