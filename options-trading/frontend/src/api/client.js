@@ -239,6 +239,8 @@ export const api = {
   brokerPing: (repair = true) =>
     req(`/api/broker/ping?repair=${repair ? "true" : "false"}`),
   brokerDesk: () => req("/api/broker/desk"),
+  accountFlat: () => req("/api/broker/account-flat", { method: "POST" }),
+  clearLossKill: () => req("/api/broker/loss-kill/clear", { method: "POST" }),
   positionAction: (body) =>
     req("/api/positions/action", {
       method: "POST",

@@ -18,6 +18,8 @@ _ALERT_KINDS = {
     "sqoff_blocked",
     "persist",
     "lease",
+    "loss_kill",
+    "account_flat",
 }
 _ALERT_LEVELS = {"warn", "err", "error", "critical"}
 

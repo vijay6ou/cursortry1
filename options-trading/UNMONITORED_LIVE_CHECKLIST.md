@@ -62,12 +62,12 @@ supervised soak has passed. Until then: **supervised LIVE only**.
 ## P1 — before full-day unattended
 
 - [x] Persist-failure fail-closed (disk full → reject mutations)
-- [ ] Real exchange SL or explicit “engine-only SL” warning + max loss kill switch
+- [x] Explicit engine-only SL warning (LIVE desk + flags) + max-loss kill switch (`loss_kill` / clear API)
 - [x] Off-host alert hook (webhook) on LOGIN_REQUIRED / FROZEN / reconcile park (`ALERT_WEBHOOK_URL`)
-- [ ] SSL verify on in production (or documented exception)
-- [ ] Account-flat emergency (engine + orphans + chain)
+- [x] SSL verify posture documented (`docs/SSL_POSTURE.md`; VPS currently verify-off exception)
+- [x] Account-flat emergency (`POST /api/broker/account-flat` — engine + NetWise residuals)
 - [x] Single-worker enforced via file lease + docs (`docs/SINGLE_WORKER.md`)
-- [x] Crash/retry idempotency + stop-with-open-risk tests (Wave C/D suite)
+- [x] Crash/retry idempotency + stop-with-open-risk tests (Wave C/D + E suites)
 
 ## P2 — maturity
 
@@ -113,4 +113,5 @@ idempotency keys, pending/orphan fill watchers, scheduled delays, desk
 ARMED/FROZEN strip, emergency SqOff on interactive-only.
 
 Still required before unattended claim: supervised market soak (criteria
-1–3), P1 persist fail-closed + off-host alerts, SSL posture documented.
+1–3), prefer SSL verify-on (see `docs/SSL_POSTURE.md`), and exchange SL
+or continued acceptance of engine-only SL under supervision.

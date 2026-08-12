@@ -71,7 +71,7 @@ const FLAG_FIELDS = [
   ["implied_future", "Implied / Synthetic Futures"],
   ["allow_far_strikes", "Allow Far Strikes"],
   ["premium_greek_legs", "Premium / Greek Legs"],
-  ["leg_sl_at_broker", "Leg SL at Broker"],
+  ["leg_sl_at_broker", "Leg SL at Broker (SIM only — ignored in LIVE / engine SL)"],
   ["trail_sl_only_after_move_to_cost", "Trail SL after Move to Cost"],
   ["force_other_legs_on_wt", "Force other legs on W&T"],
   ["trail_wait_and_trade", "Trail Wait & Trade"],

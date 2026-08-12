@@ -234,6 +234,23 @@ def broker_status() -> dict:
         status["risk_mode"] = desk.get("risk_mode")
     except Exception as exc:
         logger.debug("desk health attach failed: %s", exc)
+    try:
+        from app.core.settings import get_settings
+        from app.engine.portfolio_engine import engine as _engine
+
+        settings = get_settings()
+        kill = _engine.loss_kill_status()
+        status["persist_frozen"] = bool(getattr(_engine, "_persist_frozen", False))
+        status["persist_error"] = getattr(_engine, "_persist_error", None)
+        status["loss_kill"] = kill
+        status["sl_mode"] = "engine_only" if settings.is_live else "sim_broker_stub"
+        if isinstance(status.get("desk"), dict):
+            status["desk"]["persist_frozen"] = status["persist_frozen"]
+            status["desk"]["persist_error"] = status["persist_error"]
+            status["desk"]["loss_kill"] = kill
+            status["desk"]["sl_mode"] = status["sl_mode"]
+    except Exception as exc:
+        logger.debug("persist/kill desk attach failed: %s", exc)
     return status
 
 

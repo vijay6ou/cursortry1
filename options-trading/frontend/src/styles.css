@@ -209,6 +209,22 @@ button {
   letter-spacing: 0.04em;
 }
 
+.live-sl-banner {
+  margin: -6px 0 12px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(180, 35, 24, 0.35);
+  background: rgba(180, 35, 24, 0.08);
+  color: #7f1d1d;
+  font-size: 0.84rem;
+  line-height: 1.35;
+}
+
+.live-sl-banner strong {
+  font-family: var(--mono);
+  letter-spacing: 0.03em;
+}
+
 .pill-mode-sim {
   background: rgba(15, 107, 76, 0.12);
   border-color: rgba(15, 107, 76, 0.32);

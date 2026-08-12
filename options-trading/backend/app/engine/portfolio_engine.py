@@ -177,6 +177,10 @@ class PortfolioEngine:
         # Fail-closed: disk checkpoint failed — reject new mutations until persist works
         self._persist_frozen: bool = False
         self._persist_error: str | None = None
+        # Max-loss kill switch: blocks new risk until operator clears
+        self._loss_kill_active: bool = False
+        self._loss_kill_reason: str | None = None
+        self._loss_kill_at: str | None = None
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
@@ -569,6 +573,166 @@ class PortfolioEngine:
                 self._persist_error
                 or "Durable checkpoint failed — mutations frozen until persist recovers"
             )
+        if self._loss_kill_active:
+            raise ValueError(
+                self._loss_kill_reason
+                or "Max-loss kill switch active — clear kill switch before new risk"
+            )
+
+    def trip_loss_kill(self, reason: str) -> None:
+        """Freeze new risk after account/strategy max-loss. Idempotent."""
+        if self._loss_kill_active:
+            return
+        self._loss_kill_active = True
+        self._loss_kill_reason = reason
+        self._loss_kill_at = self.now().isoformat(timespec="seconds")
+        try:
+            from app.engine.activity import record_event
+
+            record_event(
+                level="err",
+                kind="loss_kill",
+                text=f"Max-loss kill switch TRIPPED — {reason}",
+                details={"reason": reason, "at": self._loss_kill_at},
+            )
+        except Exception:
+            pass
+
+    def clear_loss_kill(self) -> dict:
+        was = self._loss_kill_active
+        reason = self._loss_kill_reason
+        self._loss_kill_active = False
+        self._loss_kill_reason = None
+        self._loss_kill_at = None
+        if was:
+            try:
+                from app.engine.activity import record_event
+
+                record_event(
+                    level="ok",
+                    kind="loss_kill",
+                    text="Max-loss kill switch CLEARED by operator",
+                    details={"previous_reason": reason},
+                )
+            except Exception:
+                pass
+        return {"ok": True, "was_active": was, "previous_reason": reason}
+
+    def loss_kill_status(self) -> dict:
+        return {
+            "active": bool(self._loss_kill_active),
+            "reason": self._loss_kill_reason,
+            "at": self._loss_kill_at,
+        }
+
+    def account_flat_emergency(self, reason: str = "Account flat emergency") -> dict:
+        """Flatten engine books + all Jainam NetWise residuals (LIVE) / SIM books.
+
+        Unlike Stop LIVE, this does not switch mode or logout — it only exits risk.
+        """
+        from app.core.settings import get_settings
+
+        engine_done: list[str] = []
+        broker_done: list[dict] = []
+        errors: list[str] = []
+
+        with self._lock:
+            targets = [
+                rt
+                for rt in list(self.portfolios.values())
+                if rt.status
+                in (
+                    PortfolioStatus.ACTIVE,
+                    PortfolioStatus.EXECUTING,
+                    PortfolioStatus.MONITORING,
+                    PortfolioStatus.WAITING_REENTRY,
+                    PortfolioStatus.RECOVERY_REQUIRED,
+                )
+                or any(
+                    l.status in self._OPENISH and int(l.filled_qty or 0) > 0 for l in rt.legs
+                )
+            ]
+            for rt in targets:
+                try:
+                    self._square_off_portfolio(rt, reason)
+                    engine_done.append(rt.config.id)
+                except Exception as exc:
+                    logger.exception("account_flat engine %s: %s", rt.config.id, exc)
+                    errors.append(f"engine:{rt.config.id}:{exc}")
+            try:
+                self.persist()
+            except Exception as exc:
+                errors.append(f"persist:{exc}")
+
+        if get_settings().is_live:
+            try:
+                from app.brokers.jainam_xts import jainam_broker
+
+                positions = jainam_broker.list_positions(use_cache=False) or []
+                for pos in positions:
+                    qty = int(getattr(pos, "qty", 0) or 0)
+                    sym = str(getattr(pos, "trading_symbol", "") or "")
+                    if qty == 0 or not sym:
+                        continue
+                    try:
+                        res = jainam_broker.adjust_live_position(
+                            trading_symbol=sym,
+                            action="squareoff",
+                            value="100%",
+                            exchange=str(getattr(pos, "exchange", None) or "NSEFO"),
+                            exchange_instrument_id=getattr(pos, "exchange_instrument_id", None),
+                            product=str(
+                                getattr(getattr(pos, "product", None), "value", None)
+                                or getattr(pos, "product", None)
+                                or "NRML"
+                            ),
+                        )
+                        broker_done.append(
+                            {
+                                "trading_symbol": sym,
+                                "qty": qty,
+                                "ok": bool(res.get("ok")),
+                                "order_id": (res.get("order") or {}).get("id")
+                                or (res.get("order") or {}).get("app_order_id"),
+                            }
+                        )
+                    except Exception as exc:
+                        logger.exception("account_flat broker %s: %s", sym, exc)
+                        errors.append(f"broker:{sym}:{exc}")
+                        broker_done.append(
+                            {
+                                "trading_symbol": sym,
+                                "qty": qty,
+                                "ok": False,
+                                "error": str(exc),
+                            }
+                        )
+            except Exception as exc:
+                errors.append(f"list_positions:{exc}")
+
+        try:
+            from app.engine.activity import record_event
+
+            record_event(
+                level="warn" if errors else "ok",
+                kind="account_flat",
+                text=f"{reason} — engine={len(engine_done)} broker={len(broker_done)}",
+                details={
+                    "engine_done": engine_done,
+                    "broker_done": broker_done,
+                    "errors": errors,
+                },
+            )
+        except Exception:
+            pass
+
+        return {
+            "ok": not errors,
+            "engine_squared": engine_done,
+            "broker_squared": broker_done,
+            "errors": errors,
+            "reason": reason,
+        }
 
     def persist_users(self) -> None:
         """Persist account/risk parameters edited from the dashboard."""
@@ -1145,6 +1309,11 @@ class PortfolioEngine:
 
     def execute(self, pid: str, manual: bool = False) -> PortfolioRuntime:
         self.require_writable()
+        if self._loss_kill_active:
+            raise ValueError(
+                self._loss_kill_reason
+                or "Max-loss kill switch active — clear before Execute"
+            )
         with self._lock:
             rt = self._require(pid)
             if "_REX" in rt.config.name and not rt.config.name.endswith("_REX"):
@@ -1459,10 +1628,16 @@ class PortfolioEngine:
                         except Exception as exc:
                             logger.exception("tick error %s: %s", pid, exc)
                             self._note(rt, f"Error: {exc}", level="err")
+                flat_reason = None
                 with self._lock:
                     self._tick_strategy_limits()
-                    self._tick_user_limits()
+                    flat_reason = self._tick_user_limits()
                     self._tick_day_rollover()
+                if flat_reason:
+                    try:
+                        self.account_flat_emergency(flat_reason)
+                    except Exception as exc:
+                        logger.exception("max_loss account_flat failed: %s", exc)
                 self._record_pnl_tick()
                 self._record_dashboard_snapshot()
                 # Continuous memory: snapshot the live book every ~15s so a
@@ -1528,7 +1703,7 @@ class PortfolioEngine:
                     break
             return
         if kind == "execute_leg":
-            if not self._live_risk_armed():
+            if not self._new_risk_allowed():
                 return
             lid = item.get("leg_id")
             for l in rt.legs:
@@ -1537,7 +1712,7 @@ class PortfolioEngine:
                     self._enter_leg(rt, l)
             return
         if kind == "execute_other_portfolio":
-            if not self._live_risk_armed():
+            if not self._new_risk_allowed():
                 return
             name = item.get("name")
             if name:
@@ -1546,7 +1721,7 @@ class PortfolioEngine:
                         self.execute(other.config.id, manual=True)
             return
         if kind == "reexecute_leg":
-            if not self._live_risk_armed():
+            if not self._new_risk_allowed():
                 return
             leg_id = item.get("leg_id")
             for leg in rt.legs:
@@ -1663,6 +1838,10 @@ class PortfolioEngine:
             from app.core.settings import get_settings
 
             return not get_settings().is_live
+
+    def _new_risk_allowed(self) -> bool:
+        """Entries / re-entries blocked by feed freeze or max-loss kill switch."""
+        return self._live_risk_armed() and not self._loss_kill_active
 
     def _track_broker_order(self, leg: LegRuntime, order: Order) -> None:
         client_key = order.client_order_id or order.id
@@ -2039,13 +2218,15 @@ class PortfolioEngine:
         if getattr(rt, "_entry_job", None):
             job = rt._entry_job  # type: ignore
             if float(job.get("due_mono") or 0) <= time.monotonic():
-                if self._live_risk_armed():
+                if self._new_risk_allowed():
                     self._continue_entry_job(rt)
-                # else: wait until armed again
+                # else: wait until armed / kill cleared
             # Still allow session sqoff while entry is queued
         # Fail-closed: when LIVE feed is not healthy, freeze new risk + auto exits.
         # Session SqOff time still fires (risk reduction). Manual API SqOff uses interactive gate.
+        # Max-loss kill blocks new entries/re-entries but keeps protective tgt/SL exits.
         armed = self._live_risk_armed()
+        allow_new = self._new_risk_allowed()
 
         # SqOff time (IST via self.now()). Do not instant-kill portfolios that were
         # manually fired at/after sqoff today — needed for SIM / after-hours testing.
@@ -2105,28 +2286,30 @@ class PortfolioEngine:
             return
 
         if rt.status == PortfolioStatus.MONITORING:
-            self._tick_monitoring_entry(rt, now)
+            if allow_new:
+                self._tick_monitoring_entry(rt, now)
             return
 
         if rt.status in (PortfolioStatus.ACTIVE, PortfolioStatus.EXECUTING):
-            # pending wait & trade / range / start time legs
-            for leg in rt.legs:
-                if leg.status == LegStatus.WAIT_AND_TRADE:
-                    self._check_wait_and_trade(rt, leg)
-                elif leg.status == LegStatus.RANGE_BREAKOUT:
-                    self._check_range_breakout(rt, leg)
-                elif leg.status == LegStatus.IDLE and leg.config.start_time:
-                    if now.time() >= leg.config.start_time:
-                        self._enter_leg(rt, leg)
-                elif leg.status == LegStatus.REENTRY_WAITING:
-                    if self._monitor_due(
-                        rt.config.id,
-                        f"reentry:{leg.config.id}",
-                        cfg.other.reentry.monitoring_type,
-                        cfg.other.reentry.minute_or_interval,
-                        now,
-                    ):
-                        self._check_reentry(rt, leg)
+            # pending wait & trade / range / start time legs (blocked by kill switch)
+            if allow_new:
+                for leg in rt.legs:
+                    if leg.status == LegStatus.WAIT_AND_TRADE:
+                        self._check_wait_and_trade(rt, leg)
+                    elif leg.status == LegStatus.RANGE_BREAKOUT:
+                        self._check_range_breakout(rt, leg)
+                    elif leg.status == LegStatus.IDLE and leg.config.start_time:
+                        if now.time() >= leg.config.start_time:
+                            self._enter_leg(rt, leg)
+                    elif leg.status == LegStatus.REENTRY_WAITING:
+                        if self._monitor_due(
+                            rt.config.id,
+                            f"reentry:{leg.config.id}",
+                            cfg.other.reentry.monitoring_type,
+                            cfg.other.reentry.minute_or_interval,
+                            now,
+                        ):
+                            self._check_reentry(rt, leg)
 
             # targets / SL
             target_due = self._monitor_due(
@@ -4190,6 +4373,9 @@ class PortfolioEngine:
                 self.strategy_square_off(tag)
             if strat.max_loss is not None and pnl <= -abs(strat.max_loss):
                 self.strategy_square_off(tag)
+                self.trip_loss_kill(
+                    f"Strategy {tag} max_loss hit (pnl={pnl:.2f}, limit={strat.max_loss})"
+                )
             pl = strat.profit_lock
             if pl.if_profit_reaches and pnl >= pl.if_profit_reaches and pl.lock_minimum_profit_at:
                 if not hasattr(strat, "_locked"):
@@ -4197,14 +4383,26 @@ class PortfolioEngine:
                 elif pnl <= strat._locked:  # type: ignore
                     self.strategy_square_off(tag)
 
-    def _tick_user_limits(self) -> None:
+    def _tick_user_limits(self) -> str | None:
+        """Apply user PnL limits. Returns account-flat reason when LIVE max_loss trips."""
+        from app.core.settings import get_settings
+
+        flat_reason: str | None = None
         for user in self.users.values():
             pnl = sum(rt.pnl for rt in self.portfolios.values())
             user.pnl = pnl
             if user.max_profit is not None and pnl >= user.max_profit:
                 self.user_square_off(user.id)
             if user.max_loss is not None and pnl <= -abs(user.max_loss):
+                # Engine flatten + trip kill (LIVE API user-sqoff remains blocked;
+                # this path is the monitor kill switch).
                 self.user_square_off(user.id)
+                self.trip_loss_kill(
+                    f"User {user.id} max_loss hit (pnl={pnl:.2f}, limit={user.max_loss})"
+                )
+                if get_settings().is_live:
+                    flat_reason = f"User max_loss account flat ({user.id})"
+        return flat_reason
 
     def _require(self, pid: str) -> PortfolioRuntime:
         rt = self.portfolios.get(pid)

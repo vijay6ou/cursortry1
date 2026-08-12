@@ -1315,6 +1315,11 @@ export default function App({ onLock }) {
   const connDetail = conn?.connection?.detail || broker?.warning || "";
   const riskMode = conn?.risk_mode || conn?.desk?.risk_mode || (connState === "LIVE" || connState === "SIM" ? "ARMED" : "FROZEN");
   const deskFrozen = Boolean(conn?.frozen ?? conn?.desk?.frozen ?? riskMode === "FROZEN");
+  const persistFrozen = Boolean(conn?.persist_frozen ?? conn?.desk?.persist_frozen);
+  const persistError = conn?.persist_error || conn?.desk?.persist_error || "";
+  const lossKill = conn?.loss_kill || conn?.desk?.loss_kill || {};
+  const lossKillActive = Boolean(lossKill.active);
+  const slMode = conn?.sl_mode || conn?.desk?.sl_mode || (broker?.is_live ? "engine_only" : "sim");
   const lastRepair = conn?.desk?.last_repair_at || conn?.last_repair_at;
   const snapAge = conn?.desk?.snapshot_age_sec;
   const connClass =
@@ -1494,9 +1499,19 @@ export default function App({ onLock }) {
         </span>
       </div>
       <div
-        className={`desk-health ${deskFrozen ? "desk-health-frozen" : "desk-health-armed"}`}
+        className={`desk-health ${
+          persistFrozen || lossKillActive || deskFrozen
+            ? "desk-health-frozen"
+            : "desk-health-armed"
+        }`}
         role="status"
-        title={conn?.desk?.last_freeze_reason || connDetail || ""}
+        title={
+          persistError ||
+          lossKill.reason ||
+          conn?.desk?.last_freeze_reason ||
+          connDetail ||
+          ""
+        }
       >
         <span>
           Risk <strong className="mono">{riskMode}</strong>
@@ -1526,7 +1541,28 @@ export default function App({ onLock }) {
             {snapAge != null ? `${Math.round(snapAge)}s` : "—"}
           </strong>
         </span>
+        {persistFrozen && (
+          <span title={persistError || "Checkpoint write failed"}>
+            Persist <strong className="mono">FROZEN</strong>
+          </span>
+        )}
+        {lossKillActive && (
+          <span title={lossKill.reason || "Max-loss kill switch"}>
+            Kill <strong className="mono">TRIPPED</strong>
+          </span>
+        )}
+        {broker?.is_live && (
+          <span title="Protective SL is monitored by the engine — Jainam exchange SL is not placed">
+            SL <strong className="mono">ENGINE</strong>
+          </span>
+        )}
       </div>
+      {broker?.is_live && (
+        <div className="live-sl-banner" role="status">
+          LIVE stop-loss is <strong>engine-only</strong> (ticks → market exit). Jainam
+          exchange SL is not placed. Set User/Strategy max-loss for the kill switch.
+        </div>
+      )}
       <header className="topbar">
         <div className="brand">
           <h1>
@@ -1637,7 +1673,7 @@ export default function App({ onLock }) {
               Go LIVE + Login
             </button>
           </HelpTip>
-          {broker?.is_live ? (
+          {broker?.is_live && (
             <HelpTip
               title="Stop LIVE"
               how="Flattens open engine books (or parks residuals as RecoveryRequired), logs out Jainam, then switches to Simulator. Soft stop refuses if broker risk remains; Force parks without SIM-managing LIVE legs."
@@ -1696,7 +1732,67 @@ export default function App({ onLock }) {
                 Stop LIVE
               </button>
             </HelpTip>
-          ) : (
+          )}
+          {broker?.is_live && (
+            <HelpTip
+              title="Account Flat"
+              how="Emergency flatten: squares every open engine book, then squares every non-zero Jainam NetWise position (orphans / chain included). Does not logout or switch to SIM."
+            >
+              <button
+                className="btn btn-danger"
+                type="button"
+                onClick={() => {
+                  if (
+                    !confirmDesk(
+                      "ACCOUNT FLAT?\n\nExits ALL engine books and ALL Jainam NetWise positions (including orphans/chain). Mode stays LIVE."
+                    )
+                  ) {
+                    return;
+                  }
+                  act(
+                    () => api.accountFlat(),
+                    "Account flat requested",
+                    { kind: "account_flat", details: { action: "account-flat" } }
+                  );
+                }}
+              >
+                Account Flat
+              </button>
+            </HelpTip>
+          )}
+          {lossKillActive && (
+            <HelpTip
+              title="Clear max-loss kill"
+              how="After a User/Strategy max-loss trip, new entries stay blocked until you clear the kill switch."
+            >
+              <button
+                className="btn btn-warn"
+                type="button"
+                onClick={() => {
+                  if (
+                    !confirmDesk(
+                      `Clear max-loss kill switch?\n\n${lossKill.reason || "Kill is active."}`
+                    )
+                  ) {
+                    return;
+                  }
+                  act(
+                    async () => {
+                      const r = await api.clearLossKill();
+                      const p = await api.brokerPing(false).catch(() => null);
+                      if (p) setConn(p);
+                      return r;
+                    },
+                    "Kill switch cleared",
+                    { kind: "loss_kill", details: { action: "clear" } }
+                  );
+                }}
+              >
+                Clear Kill
+              </button>
+            </HelpTip>
+          )}
+          {!broker?.is_live && (
             <HelpTip
               title="Use Simulator"
               how="Paper-trading mode. Portfolios, chain punches and adjusts fill against the SIM book — no broker orders. Failures (schedule, gap, leg reject) still land in Activity with the reason."
@@ -2520,7 +2616,7 @@ export default function App({ onLock }) {
                     [
                       "leg_sl_at_broker",
                       broker?.is_live
-                        ? "Leg SL at Broker (SIM only — ignored in LIVE)"
+                        ? "Leg SL at Broker (SIM only — LIVE uses engine SL)"
                         : "Leg SL at Broker (SIM stub)",
                     ],
                     ["trail_sl_only_after_move_to_cost", "Trail SL after Move to Cost"],

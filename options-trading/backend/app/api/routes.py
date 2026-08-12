@@ -848,6 +848,7 @@ def broker_desk():
     from app.brokers.runtime import broker_status as status_fn
 
     status = status_fn()
+    kill = engine.loss_kill_status()
     return {
         "ok": True,
         **(status.get("desk") or {}),
@@ -856,7 +857,32 @@ def broker_desk():
         "trading_mode": status.get("trading_mode"),
         "persist_frozen": bool(getattr(engine, "_persist_frozen", False)),
         "persist_error": getattr(engine, "_persist_error", None),
+        "loss_kill": kill,
+        "sl_mode": status.get("sl_mode")
+        or ("engine_only" if get_settings().is_live else "sim_broker_stub"),
     }
+
+
+@router.post("/broker/account-flat")
+def broker_account_flat():
+    """Emergency: flatten all engine books + all Jainam NetWise residuals (LIVE)."""
+    _require_interactive_emergency()
+    result = engine.account_flat_emergency("Operator account-flat")
+    if not result.get("ok"):
+        errs = result.get("errors") or []
+        detail = (
+            f"Account flat incomplete: {'; '.join(str(e) for e in errs[:5])}"
+            if errs
+            else "Account flat incomplete"
+        )
+        raise HTTPException(409, detail)
+    return {"ok": True, **result}
+
+
+@router.post("/broker/loss-kill/clear")
+def broker_clear_loss_kill():
+    """Operator acknowledge — allow new risk after max-loss kill switch."""
+    return engine.clear_loss_kill()
 
 
 @router.post("/portfolios/{pid}/execute")

@@ -69,6 +69,11 @@ async def lifespan(app: FastAPI):
         auth_api.auth_required(),
         not settings.jainam_disable_ssl_verify,
     )
+    if settings.jainam_disable_ssl_verify:
+        logging.getLogger("options").warning(
+            "JAINAM_DISABLE_SSL_VERIFY=true — TLS certificate verification is OFF. "
+            "Documented exception only; see docs/SSL_POSTURE.md. Prefer verify=on in production."
+        )
     yield
     try:
         from app.brokers.desk_health import stop_keepalive
