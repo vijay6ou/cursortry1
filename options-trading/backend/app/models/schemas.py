@@ -171,6 +171,8 @@ class DynamicHedgeSettings(BaseModel):
     max_bid_ask_spread: Optional[float] = None
     strike_step: Optional[float] = None
     nifty_500_strikes_only: bool = False
+    # OTM = away from spot (default); ITM = toward/through spot; BOTH = search both sides
+    prefer_side: str = "OTM"  # ITM | OTM | BOTH
 
 
 class ExtraConditions(BaseModel):

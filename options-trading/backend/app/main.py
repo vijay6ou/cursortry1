@@ -50,6 +50,10 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(
             "LIVE mode requires a 6-digit DASHBOARD_PIN — refusing to start unprotected"
         )
+    if settings.enforce_single_worker:
+        from app.core.worker_lease import acquire_worker_lease
+
+        acquire_worker_lease()
     runtime.ensure_started()
     engine.start()
     try:
@@ -73,6 +77,12 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     engine.stop()
+    try:
+        from app.core.worker_lease import release_worker_lease
+
+        release_worker_lease()
+    except Exception:
+        pass
     try:
         runtime.market.stop()
     except Exception:

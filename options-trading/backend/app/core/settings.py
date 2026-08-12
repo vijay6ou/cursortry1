@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     )
     # Comma-separated proxy IPs allowed to supply X-Forwarded-For for PIN rate limits
     trusted_proxy_ips: str = Field(default="", alias="TRUSTED_PROXY_IPS")
+    # Optional webhook for freeze / park / repair / persist alerts (POST JSON)
+    alert_webhook_url: Optional[str] = Field(default=None, alias="ALERT_WEBHOOK_URL")
+    # Refuse start if another worker holds data/worker.lease (default on)
+    enforce_single_worker: bool = Field(default=True, alias="ENFORCE_SINGLE_WORKER")
 
     @property
     def is_live(self) -> bool:

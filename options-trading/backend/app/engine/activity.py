@@ -106,7 +106,14 @@ def record_event(
     }
     if entry_id:
         entry["id"] = entry_id
-    return append_activity(day, entry)
+    result = append_activity(day, entry)
+    try:
+        from app.core.alerts import send_alert_async
+
+        send_alert_async(result if isinstance(result, dict) else entry)
+    except Exception:
+        pass
+    return result
 
 
 def record_portfolio_event(

@@ -174,6 +174,9 @@ class PortfolioEngine:
         self._client_order_index: dict[str, str] = {}
         # Chain / position actions placed with wait_fill=False
         self._orphan_fills: list[dict] = []
+        # Fail-closed: disk checkpoint failed — reject new mutations until persist works
+        self._persist_frozen: bool = False
+        self._persist_error: str | None = None
 
     # ------------------------------------------------------------------ clock
     def now(self) -> datetime:
@@ -509,26 +512,63 @@ class PortfolioEngine:
         }
 
     def persist(self) -> None:
-        """Write all portfolio configs + status to disk."""
-        try:
-            from app.storage.portfolio_store import runtime_to_snapshot, save_snapshots
+        """Write all portfolio configs + status to disk. Raises PersistError on failure."""
+        from app.core.persist_errors import PersistError
+        from app.storage.portfolio_store import runtime_to_snapshot, save_snapshots
 
+        try:
             with self._lock:
                 snaps = [runtime_to_snapshot(rt) for rt in self.portfolios.values()]
             save_snapshots(snaps)
+            self._persist_frozen = False
+            self._persist_error = None
+        except PersistError as exc:
+            self._mark_persist_frozen(str(exc))
+            raise
         except Exception as exc:
             logger.exception("Portfolio persist failed: %s", exc)
+            self._mark_persist_frozen(str(exc))
+            raise PersistError(f"Portfolio persist failed: {exc}") from exc
 
     def persist_tags(self) -> None:
         """Write all strategy tags to disk (custom tags survive restart)."""
-        try:
-            from app.storage.portfolio_store import save_tags
+        from app.core.persist_errors import PersistError
+        from app.storage.portfolio_store import save_tags
 
+        try:
             with self._lock:
                 tags = [t.model_dump(mode="json") for t in self.strategies.values()]
             save_tags(tags)
+        except PersistError:
+            raise
         except Exception as exc:
             logger.exception("Strategy tag persist failed: %s", exc)
+            raise PersistError(f"Strategy tag persist failed: {exc}") from exc
+
+    def _mark_persist_frozen(self, detail: str) -> None:
+        self._persist_frozen = True
+        self._persist_error = detail
+        try:
+            from app.engine.activity import record_event
+
+            record_event(
+                level="err",
+                kind="persist",
+                text=f"Persist failed — mutations frozen: {detail}",
+                details={"error": detail},
+            )
+        except Exception:
+            pass
+
+    def require_writable(self) -> None:
+        """Fail-closed gate for API/engine mutations after a disk failure."""
+        from app.core.persist_errors import PersistError
+
+        if self._persist_frozen:
+            raise PersistError(
+                self._persist_error
+                or "Durable checkpoint failed — mutations frozen until persist recovers"
+            )
 
     def persist_users(self) -> None:
         """Persist account/risk parameters edited from the dashboard."""
@@ -742,6 +782,7 @@ class PortfolioEngine:
 
     # ------------------------------------------------------------------ CRUD
     def create_portfolio(self, config: PortfolioConfig, *, apply_defaults: bool = True) -> PortfolioRuntime:
+        self.require_writable()
         with self._lock:
             # Builder/API payloads already carry explicit leg On Target / On SL —
             # only fill tag defaults when legs are empty (predefined template).
@@ -774,6 +815,7 @@ class PortfolioEngine:
         return rt
 
     def update_portfolio(self, config: PortfolioConfig, *, allow_active: bool = False) -> PortfolioRuntime:
+        self.require_writable()
         with self._lock:
             existing = self.portfolios.get(config.id)
             if not existing:
@@ -957,6 +999,8 @@ class PortfolioEngine:
             config.dynamic_hedge.max_premium = float(data["hedge_max_premium"])
         if "hedge_unsatisfied_action" in data:
             config.dynamic_hedge.unsatisfied_action = data["hedge_unsatisfied_action"]
+        if "hedge_prefer_side" in data and data["hedge_prefer_side"]:
+            config.dynamic_hedge.prefer_side = str(data["hedge_prefer_side"]).upper()
         if "execute_legs_delay_seconds" in data:
             config.other.execute_legs_delay_seconds = float(data["execute_legs_delay_seconds"])
         if "reexecute_count" in data:
@@ -1100,6 +1144,7 @@ class PortfolioEngine:
         return rt
 
     def execute(self, pid: str, manual: bool = False) -> PortfolioRuntime:
+        self.require_writable()
         with self._lock:
             rt = self._require(pid)
             if "_REX" in rt.config.name and not rt.config.name.endswith("_REX"):
@@ -1154,10 +1199,14 @@ class PortfolioEngine:
             return rt
 
     def square_off(self, pid: str, reason: str = "Manual") -> PortfolioRuntime:
+        # Emergency exits allowed even when persist is frozen — still try checkpoint after
         with self._lock:
             rt = self._require(pid)
             self._square_off_portfolio(rt, reason)
-            self.persist()
+            try:
+                self.persist()
+            except Exception as exc:
+                logger.error("Persist after square_off failed: %s", exc)
             return rt
 
     def mark_completed(self, pid: str) -> PortfolioRuntime:
@@ -1420,7 +1469,10 @@ class PortfolioEngine:
                 # crash/deploy never loses fills, PnL baselines, or Tgt/SL state
                 if time.monotonic() - self._last_persist_mono > 15.0:
                     self._last_persist_mono = time.monotonic()
-                    self.persist()
+                    try:
+                        self.persist()
+                    except Exception as exc:
+                        logger.error("Periodic persist failed (fail-closed): %s", exc)
             except Exception:
                 logger.exception("monitor loop error")
             time.sleep(0.35)
@@ -1687,12 +1739,10 @@ class PortfolioEngine:
             return order
 
         # Persist intent key before network call so crash/retry keeps the same key
+        self.require_writable()
         leg.broker_orders[client_key] = "PENDING"
         self._client_order_index[client_key] = "PENDING"
-        try:
-            self.persist()
-        except Exception:
-            pass
+        self.persist()
 
         is_live = bool(get_settings().is_live)
         def _place():
@@ -4072,6 +4122,7 @@ class PortfolioEngine:
             step = 500
         atm = atm_strike(underlying, step)
         exp = rt.config.expiry or date.today()
+        prefer = str(getattr(dh, "prefer_side", None) or "OTM").upper()
 
         for leg in list(rt.legs):
             if not leg.config.hedge_required or leg.config.transaction != TransactionType.SELL:
@@ -4081,8 +4132,24 @@ class PortfolioEngine:
             opt = leg.config.option_type
             best = None
             best_px = 1e9
+            # Candidate strikes by prefer_side: OTM away from spot, ITM toward/through, BOTH
+            candidates: list[float] = []
             for d in range(dh.min_hedge_distance, dh.max_hedge_distance + 1):
-                strike = round_to_strike(atm + d * step, step) if opt == OptionType.CE else round_to_strike(atm - d * step, step)
+                if prefer in ("OTM", "BOTH"):
+                    if opt == OptionType.CE:
+                        candidates.append(round_to_strike(atm + d * step, step))
+                    else:
+                        candidates.append(round_to_strike(atm - d * step, step))
+                if prefer in ("ITM", "BOTH"):
+                    if opt == OptionType.CE:
+                        candidates.append(round_to_strike(atm - d * step, step))
+                    else:
+                        candidates.append(round_to_strike(atm + d * step, step))
+            seen: set[float] = set()
+            for strike in candidates:
+                if strike in seen or strike <= 0:
+                    continue
+                seen.add(strike)
                 tsym = trading_symbol(rt.config.symbol, exp, strike, opt)
                 q = market_data.quote(tsym, rt.config.symbol)
                 if not q or q.ltp > dh.max_premium:

@@ -37,6 +37,14 @@ from app.models.schemas import (
 router = APIRouter()
 
 
+def _http_persist(exc: Exception) -> HTTPException:
+    from app.core.persist_errors import PersistError
+
+    if isinstance(exc, PersistError):
+        return HTTPException(503, str(exc))
+    return HTTPException(400, str(exc))
+
+
 # --------------------------------------------------------------------------- broker / mode
 @router.get("/broker/status")
 def broker_status():
@@ -859,6 +867,10 @@ def execute_portfolio(pid: str):
     except KeyError:
         raise HTTPException(404, "Not found")
     except Exception as e:
+        from app.core.persist_errors import PersistError
+
+        if isinstance(e, PersistError):
+            raise HTTPException(503, str(e))
         raise HTTPException(400, str(e))
 
 

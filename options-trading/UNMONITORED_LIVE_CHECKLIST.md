@@ -61,13 +61,13 @@ supervised soak has passed. Until then: **supervised LIVE only**.
 
 ## P1 — before full-day unattended
 
-- [ ] Persist-failure fail-closed (disk full → reject mutations)
+- [x] Persist-failure fail-closed (disk full → reject mutations)
 - [ ] Real exchange SL or explicit “engine-only SL” warning + max loss kill switch
-- [ ] Off-host alert hook (webhook / email) on LOGIN_REQUIRED / FROZEN / reconcile park
+- [x] Off-host alert hook (webhook) on LOGIN_REQUIRED / FROZEN / reconcile park (`ALERT_WEBHOOK_URL`)
 - [ ] SSL verify on in production (or documented exception)
 - [ ] Account-flat emergency (engine + orphans + chain)
-- [ ] Single-worker enforced in systemd / docs; lease if multi-worker later
-- [ ] Fake-XTS crash/restart integration tests
+- [x] Single-worker enforced via file lease + docs (`docs/SINGLE_WORKER.md`)
+- [x] Crash/retry idempotency + stop-with-open-risk tests (Wave C/D suite)
 
 ## P2 — maturity
 

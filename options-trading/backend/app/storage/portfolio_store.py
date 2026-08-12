@@ -49,6 +49,9 @@ def load_tags() -> list[dict[str, Any]]:
 
 
 def save_tags(tags: list[dict[str, Any]]) -> None:
+    """Persist strategy tags. Raises PersistError on failure (fail-closed)."""
+    from app.core.persist_errors import PersistError
+
     path = tags_path()
     payload = {"version": 1, "tags": tags}
     with _lock:
@@ -56,6 +59,7 @@ def save_tags(tags: list[dict[str, Any]]) -> None:
             _atomic_json_write(path, payload)
         except Exception as exc:
             logger.error("Failed to persist strategy tags: %s", exc)
+            raise PersistError(f"Failed to persist strategy tags: {exc}") from exc
 
 
 def load_snapshots() -> list[dict[str, Any]]:
@@ -71,6 +75,9 @@ def load_snapshots() -> list[dict[str, Any]]:
 
 
 def save_snapshots(snapshots: list[dict[str, Any]]) -> None:
+    """Persist portfolios. Raises PersistError on failure (fail-closed)."""
+    from app.core.persist_errors import PersistError
+
     path = portfolios_path()
     payload = {"version": 1, "portfolios": snapshots}
     with _lock:
@@ -79,6 +86,7 @@ def save_snapshots(snapshots: list[dict[str, Any]]) -> None:
             logger.info("Persisted %s portfolios → %s", len(snapshots), path)
         except Exception as exc:
             logger.error("Failed to persist portfolios: %s", exc)
+            raise PersistError(f"Failed to persist portfolios: {exc}") from exc
 
 
 def pnl_ticks_path(day: str) -> Path:

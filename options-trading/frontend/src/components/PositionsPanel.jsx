@@ -1,82 +1,63 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { PCT_CHIPS, SortTh, TableToolbar, useTableQuery } from "./TableTools";
 import HelpTip from "./HelpTip";
+import { api } from "../api/client";
 
 const ROLL_STEPS = [1, 2, 3, 4, 5];
 
-/** Client-side roll preview from trading symbol + spot (snappy, no round-trip). */
-export function previewRoll(p, { mode, steps, value, underlyings }) {
-  const tsym = String(p.trading_symbol || "");
-  const m = tsym
-    .trim()
-    .toUpperCase()
-    .match(/^([A-Z0-9]+)\s+(\d{1,2}[A-Z]{3}\d{4})\s+(CE|PE)\s+(\d+(?:\.\d+)?)$/);
-  const absQty = Math.abs(Number(p.qty ?? p.net_qty ?? 0));
-  let qty = absQty;
-  const v = String(value || "100%").trim();
-  if (v.endsWith("%")) {
-    const pct = Number(v.slice(0, -1) || 100);
-    qty = pct >= 100 ? absQty : Math.max(1, Math.round((absQty * pct) / 100));
-  } else if (v) {
-    qty = Math.min(absQty, Math.max(1, Number(v) || 1));
+/** Normalize backend dry_run roll plan for the preview strip. */
+export function summarizeRollPlan(plan, { mode, trading_symbol } = {}) {
+  if (!plan) {
+    return { ok: false, summary: "No plan", trading_symbol, mode };
   }
-
-  const underlyingGuess = m ? m[1] : String(tsym).split(/\s+/)[0];
-  const uMeta = (underlyings || []).find((x) => x.symbol === underlyingGuess);
-  const lot = Math.max(1, Number(uMeta?.lot_size || p.lot_size || 1));
-  qty = Math.floor(qty / lot) * lot;
-  if (qty <= 0 && absQty >= lot) qty = lot;
-  qty = Math.min(qty, Math.floor(absQty / lot) * lot || absQty);
-
-  if (!m) {
+  if (plan.ok === false) {
     return {
       ok: false,
-      summary: `Cannot parse ${tsym}`,
-      qty,
-      lot_size: lot,
+      summary: plan.detail || plan.message || plan.error || "Roll preview failed",
+      trading_symbol,
+      mode,
+      ...plan,
     };
   }
-  const [, underlying, expS, opt, strikeS] = m;
-  const curStrike = Number(strikeS);
-  const u = (underlyings || []).find((x) => x.symbol === underlying);
-  const step = Number(u?.strike_step || (underlying.includes("SENSEX") ? 100 : 50));
-  const spot = Number(u?.spot || 0);
-  const atm = spot ? Math.round(spot / step) * step : curStrike;
-  let toStrike = curStrike;
-  const n = Math.max(1, Math.min(5, Number(steps) || 1));
-
-  if (spot) {
-    if (Math.abs(curStrike - atm) < step * 0.25) {
-      const delta = mode === "closer_atm" ? 0 : n * step;
-      toStrike = opt === "CE" ? atm + delta : atm - delta;
-    } else if (curStrike > atm) {
-      toStrike = mode === "closer_atm" ? curStrike - n * step : curStrike + n * step;
-    } else {
-      toStrike = mode === "closer_atm" ? curStrike + n * step : curStrike - n * step;
-    }
-    toStrike = Math.round(toStrike / step) * step;
-    if (toStrike === curStrike && mode === "closer_atm") toStrike = atm;
-  }
-
-  const label =
-    mode === "closer_atm"
-      ? `Closer ATM (${opt})`
-      : `Farther ATM (${opt})`;
-  const toSym = `${underlying} ${expS} ${opt} ${toStrike}`;
+  const fromStrike = plan.from_strike ?? plan.plan?.from_strike ?? plan.strike;
+  const toStrike = plan.to_strike ?? plan.plan?.to_strike ?? plan.rolled_strike;
+  const toSym = plan.to_symbol || plan.rolled_to || plan.plan?.to_symbol;
+  const qty = plan.qty ?? plan.plan?.qty;
+  const label = mode === "closer_atm" ? "Closer ATM" : "Farther ATM";
   return {
     ok: true,
-    from_strike: curStrike,
+    trading_symbol,
+    mode,
+    from_strike: fromStrike,
     to_strike: toStrike,
-    from_symbol: tsym,
     to_symbol: toSym,
     qty,
-    atm,
-    spot,
-    steps: n,
-    option_type: opt,
-    roll_mode: mode,
-    summary: `${qty} qty · ${curStrike} → ${toStrike} · ${label} ×${n}`,
+    summary:
+      plan.summary ||
+      `${qty ?? "?"} qty · ${fromStrike ?? "?"} → ${toStrike ?? "?"} · ${label}`,
+    ...plan,
   };
+}
+
+async function fetchRollPreview(p, { mode, steps, value }) {
+  const body = {
+    action: "roll",
+    dry_run: true,
+    trading_symbol: p.trading_symbol,
+    portfolio_id: p.portfolio_id,
+    leg_id: p.leg_id || null,
+    value: value || "100%",
+    exchange: p.exchange,
+    exchange_instrument_id: p.exchange_instrument_id,
+    transaction: p.transaction,
+    product: p.product,
+    option_type: p.option_type,
+    strike: p.strike,
+    expiry: p.expiry,
+    roll_mode: mode || "closer_atm",
+    steps: steps || 1,
+  };
+  return api.positionAction(body);
 }
 
 /**
@@ -203,18 +184,49 @@ export default function PositionsPanel({
 
   const showPreview = (p, mode) => {
     const value = posDraft[p.trading_symbol]?.value || masterPct;
-    const plan = previewRoll(p, { mode, steps: rollSteps, value, underlyings });
-    setPreview({ ...plan, trading_symbol: p.trading_symbol, mode });
+    setPreview({
+      ok: true,
+      summary: "Loading broker roll plan…",
+      trading_symbol: p.trading_symbol,
+      mode,
+    });
+    fetchRollPreview(p, { mode, steps: rollSteps, value })
+      .then((plan) =>
+        setPreview(summarizeRollPlan(plan, { mode, trading_symbol: p.trading_symbol }))
+      )
+      .catch((e) =>
+        setPreview({
+          ok: false,
+          summary: String(e?.message || e || "Roll preview failed"),
+          trading_symbol: p.trading_symbol,
+          mode,
+        })
+      );
   };
 
-  const punchRoll = (p, mode) => {
+  const punchRoll = async (p, mode) => {
     const value = posDraft[p.trading_symbol]?.value || masterPct;
-    const plan = previewRoll(p, { mode, steps: rollSteps, value, underlyings });
-    setPreview({ ...plan, trading_symbol: p.trading_symbol, mode });
     const label = mode === "closer_atm" ? "Closer ATM" : "Farther ATM";
+    let planSummary = "…";
+    try {
+      const plan = await fetchRollPreview(p, { mode, steps: rollSteps, value });
+      const summarized = summarizeRollPlan(plan, {
+        mode,
+        trading_symbol: p.trading_symbol,
+      });
+      setPreview(summarized);
+      if (!summarized.ok) {
+        window.alert(`Roll preview failed: ${summarized.summary}`);
+        return;
+      }
+      planSummary = summarized.summary;
+    } catch (e) {
+      window.alert(`Roll preview failed: ${e?.message || e}`);
+      return;
+    }
     if (
       !window.confirm(
-        `Punch ROLL ${label} on ${p.trading_symbol} for ${value}?\n\nPreview is shown above the table — this places real/SIM orders now.`
+        `Punch ROLL ${label} on ${p.trading_symbol} for ${value}?\n\n${planSummary}\n\nThis uses the same broker plan as the preview.`
       )
     ) {
       return;
@@ -445,18 +457,8 @@ export default function PositionsPanel({
                 const draft = posDraft[p.trading_symbol]?.value || masterPct;
                 const rowKey = rowKeyOf(p);
                 const can = absQty >= 1;
-                const closer = previewRoll(p, {
-                  mode: "closer_atm",
-                  steps: rollSteps,
-                  value: draft,
-                  underlyings,
-                });
-                const farther = previewRoll(p, {
-                  mode: "farther_atm",
-                  steps: rollSteps,
-                  value: draft,
-                  underlyings,
-                });
+                const rowPreview =
+                  preview?.trading_symbol === p.trading_symbol ? preview : null;
                 return (
                   <tr key={rowKey} className={checked.has(rowKey) ? "row-checked" : ""}>
                     <td>
@@ -541,11 +543,7 @@ export default function PositionsPanel({
                                 : ""
                             }`}
                             disabled={!can || !rollLive}
-                            title={
-                              closer.ok
-                                ? `Closer ATM: ${closer.from_strike} → ${closer.to_strike} · qty ${closer.qty}`
-                                : "Closer to ATM"
-                            }
+                            title="Hover for broker roll plan (same math as punch)"
                             onMouseEnter={() => showPreview(p, "closer_atm")}
                             onClick={() => punchRoll(p, "closer_atm")}
                           >
@@ -559,30 +557,16 @@ export default function PositionsPanel({
                                 : ""
                             }`}
                             disabled={!can || !rollLive}
-                            title={
-                              farther.ok
-                                ? `Farther ATM: ${farther.from_strike} → ${farther.to_strike} · qty ${farther.qty}`
-                                : "Farther from ATM"
-                            }
+                            title="Hover for broker roll plan (same math as punch)"
                             onMouseEnter={() => showPreview(p, "farther_atm")}
                             onClick={() => punchRoll(p, "farther_atm")}
                           >
                             Farther ATM
                           </button>
-                          {(closer.ok || farther.ok) && (
-                            <span className="roll-hint mono">
-                              {closer.ok && (
-                                <>
-                                  C {closer.from_strike}→{closer.to_strike}
-                                </>
-                              )}
-                              {closer.ok && farther.ok && " · "}
-                              {farther.ok && (
-                                <>
-                                  F {farther.from_strike}→{farther.to_strike}
-                                </>
-                              )}
-                              {" · "}qty {closer.qty || farther.qty}
+                          {rowPreview?.ok && (
+                            <span className="roll-hint mono" title={rowPreview.summary}>
+                              {rowPreview.from_strike}→{rowPreview.to_strike}
+                              {rowPreview.qty != null ? ` · qty ${rowPreview.qty}` : ""}
                             </span>
                           )}
                         </div>
