@@ -5,6 +5,7 @@ import json
 import os
 
 from broker.jainamxts.baseurl import get_interactive_url
+from broker.jainamxts.session_state import balance_client_id
 from utils.httpx_client import get_httpx_client
 from utils.logging import get_logger
 
@@ -20,9 +21,19 @@ def get_margin_data(auth_token):
 
     headers = {"authorization": auth_token, "Content-Type": "application/json"}
     logger.debug("Fetching funds with headers")
-    response = client.get(f"{get_interactive_url()}/user/balance", headers=headers)
-
+    url = f"{get_interactive_url()}/user/balance"
+    client_id = balance_client_id()
+    params = {"clientID": client_id} if client_id else None
+    response = client.get(url, headers=headers, params=params)
     margin_data = response.json()
+    if (
+        str(margin_data.get("type", "")).lower() == "error"
+        and "clientid" in str(margin_data.get("description") or "").lower()
+        and client_id
+        and not params
+    ):
+        response = client.get(url, headers=headers, params={"clientID": client_id})
+        margin_data = response.json()
 
     logger.debug("Funds Details fetched successfully")
 

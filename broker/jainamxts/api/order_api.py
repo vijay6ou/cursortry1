@@ -7,6 +7,12 @@ import time
 import httpx
 
 from broker.jainamxts.baseurl import get_interactive_url
+from broker.jainamxts.session_state import (
+    attach_client_id,
+    dealer_query_params,
+    is_investor_client,
+    set_session_state,
+)
 from broker.jainamxts.mapping.transform_data import (
     map_product_type,
     reverse_map_product_type,
@@ -21,7 +27,7 @@ from utils.logging import get_logger
 logger = get_logger(__name__)
 
 
-def get_api_response(endpoint, auth, method="GET", payload=""):
+def get_api_response(endpoint, auth, method="GET", payload="", params=None):
     AUTH_TOKEN = auth
     api_key = os.getenv("BROKER_API_KEY")
 
@@ -35,16 +41,12 @@ def get_api_response(endpoint, auth, method="GET", payload=""):
 
     url = f"{get_interactive_url()}{endpoint}"
 
-    # logger.debug(f"Request URL: {url}")
-    # logger.debug(f"Headers: {headers}")
-    # logger.debug(f'Payload: {json.dumps(payload, indent=2) if payload else "None"}')
-
     if method == "GET":
-        response = client.get(url, headers=headers)
+        response = client.get(url, headers=headers, params=params)
     elif method == "POST":
-        response = client.post(url, headers=headers, json=payload)
+        response = client.post(url, headers=headers, json=payload, params=params)
     else:
-        response = client.request(method, url, headers=headers, json=payload)
+        response = client.request(method, url, headers=headers, json=payload, params=params)
 
     # Add status attribute for compatibility with the existing codebase
     response.status = response.status_code
@@ -52,16 +54,61 @@ def get_api_response(endpoint, auth, method="GET", payload=""):
     return response.json()
 
 
+def _xts_unavailable(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("type", "")).lower() != "error":
+        return False
+    desc = str(data.get("description") or data.get("message") or "").lower()
+    return "data not available" in desc
+
+
 def get_order_book(auth):
-    return get_api_response("/orders", auth)
+    if is_investor_client() is False:
+        return get_api_response(
+            "/orders/dealerorderbook", auth, params=dealer_query_params() or None
+        )
+    data = get_api_response("/orders", auth)
+    if _xts_unavailable(data):
+        set_session_state(is_investor_client=False)
+        return get_api_response(
+            "/orders/dealerorderbook", auth, params=dealer_query_params() or None
+        )
+    return data
 
 
 def get_trade_book(auth):
-    return get_api_response("/orders/trades", auth)
+    if is_investor_client() is False:
+        data = get_api_response(
+            "/orders/dealertradebook", auth, params=dealer_query_params() or None
+        )
+        if _xts_unavailable(data):
+            return get_api_response("/orders/trades", auth, params=dealer_query_params() or None)
+        return data
+    data = get_api_response("/orders/trades", auth)
+    if _xts_unavailable(data):
+        set_session_state(is_investor_client=False)
+        dealer = get_api_response(
+            "/orders/dealertradebook", auth, params=dealer_query_params() or None
+        )
+        if not _xts_unavailable(dealer):
+            return dealer
+        return get_api_response("/orders/trades", auth, params=dealer_query_params() or None)
+    return data
 
 
 def get_positions(auth):
-    return get_api_response("/portfolio/positions?dayOrNet=NetWise", auth)
+    params = {"dayOrNet": "NetWise"}
+    if is_investor_client() is False:
+        params.update(dealer_query_params())
+        return get_api_response("/portfolio/dealerpositions", auth, params=params)
+    data = get_api_response("/portfolio/positions", auth, params=params)
+    if _xts_unavailable(data):
+        set_session_state(is_investor_client=False)
+        params.update(dealer_query_params())
+        logger.info("Jainam investor positions unavailable; using dealerpositions")
+        return get_api_response("/portfolio/dealerpositions", auth, params=params)
+    return data
 
 
 def get_holdings(auth):
@@ -172,6 +219,8 @@ def place_order_api(data, auth):
         # Traditional symbol-based payload that needs transformation
         token = get_token(data["symbol"], data["exchange"])
         newdata = transform_data(data, token)
+
+    newdata = attach_client_id(newdata)
 
     headers = {
         "authorization": AUTH_TOKEN,

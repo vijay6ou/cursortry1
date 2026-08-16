@@ -122,12 +122,16 @@ def get_positionbook_with_auth(
         # Get positions data using broker's implementation
         positions_data = broker_funcs["get_positions"](auth_token)
 
-        if "status" in positions_data and positions_data["status"] == "error":
+        if isinstance(positions_data, dict) and (
+            positions_data.get("status") == "error"
+            or str(positions_data.get("type", "")).lower() == "error"
+        ):
             return (
                 False,
                 {
                     "status": "error",
-                    "message": positions_data.get("message", "Error fetching positions data"),
+                    "message": positions_data.get("description")
+                    or positions_data.get("message", "Error fetching positions data"),
                 },
                 500,
             )

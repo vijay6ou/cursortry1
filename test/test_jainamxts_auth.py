@@ -1,5 +1,6 @@
 from broker.jainamxts.api.auth_api import authenticate_broker
 from broker.jainamxts.baseurl import reset_runtime_state, set_unique_key
+from broker.jainamxts.session_state import reset_session_state
 
 
 class _FakeResponse:
@@ -32,13 +33,16 @@ class _FakeClient:
 
 def setup_function():
     reset_runtime_state()
+    reset_session_state()
 
 
 def teardown_function():
     reset_runtime_state()
+    reset_session_state()
 
 
-def test_session_login_uses_source_and_unique_key_not_dummy_access_token(monkeypatch):
+def test_session_login_uses_source_and_unique_key_not_dummy_access_token(monkeypatch, tmp_path):
+    monkeypatch.setattr("broker.jainamxts.session_state._SESSION_PATH", tmp_path / "jainam.json")
     monkeypatch.setenv("BROKER_API_KEY", "interactive-app-key")
     monkeypatch.setenv("BROKER_API_SECRET", "interactive-secret")
     monkeypatch.setenv("BROKER_API_KEY_MARKET", "market-app-key")
@@ -68,7 +72,8 @@ def test_session_login_uses_source_and_unique_key_not_dummy_access_token(monkeyp
     assert "accessToken" not in session_call["json"]
 
 
-def test_session_login_surfaces_broker_description(monkeypatch):
+def test_session_login_surfaces_broker_description(monkeypatch, tmp_path):
+    monkeypatch.setattr("broker.jainamxts.session_state._SESSION_PATH", tmp_path / "jainam.json")
     monkeypatch.setenv("BROKER_API_KEY", "interactive-app-key")
     monkeypatch.setenv("BROKER_API_SECRET", "interactive-secret")
     monkeypatch.setenv("JAINAM_BASE_URL", "https://smpa.jainam.in:6543")

@@ -45,7 +45,7 @@ log/ws_proxy_stats.json
 
 
 # Strategy encryption key
-db/strategy_encryption.key
+db/jainamxts_session.json
 
 # DB backup files (created by upgrade/rotate_pepper.py and other migrations)
 db/backups/

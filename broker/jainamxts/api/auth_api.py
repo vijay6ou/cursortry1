@@ -6,6 +6,7 @@ from broker.jainamxts.baseurl import (
     get_unique_key,
     maybe_hostlookup,
 )
+from broker.jainamxts.session_state import set_from_login_result
 from utils.httpx_client import get_httpx_client
 from utils.logging import get_logger
 
@@ -60,15 +61,20 @@ def authenticate_broker(request_token):
         if response.status_code == 200:
             result = response.json()
             if result.get("type") == "success":
-                token = result["result"]["token"]
+                session_result = result.get("result") or {}
+                token = session_result["token"]
                 logger.debug("Auth token received successfully")
+                set_from_login_result(session_result)
+                interactive_user_id = session_result.get("userID") or session_result.get(
+                    "userId"
+                )
 
                 # Call get_feed_token() after successful authentication
-                feed_token, user_id, feed_error = get_feed_token()
+                feed_token, feed_user_id, feed_error = get_feed_token()
                 if feed_error:
                     return token, None, None, f"Feed token error: {feed_error}"
 
-                return token, feed_token, user_id, None
+                return token, feed_token, interactive_user_id or feed_user_id, None
 
             error_message = _broker_error_message(
                 response, "Authentication failed. Please try again."

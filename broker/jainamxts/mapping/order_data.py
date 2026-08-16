@@ -1,5 +1,4 @@
 import json
-from turtle import position
 
 from database.token_db import get_oa_symbol, get_symbol
 from utils.logging import get_logger
@@ -259,9 +258,19 @@ def map_position_data(position_data):
     """
     # Check if 'data' is None
     # logger.info(f"order_data: {order_data}")
+    if isinstance(position_data, list):
+        return {"positionList": position_data}
+
     if "result" not in position_data or not position_data["result"]:
         logger.info("No data available.")
         return []  # Return an empty list if no orders are available
+
+    if str(position_data.get("type", "")).lower() == "error":
+        logger.info(
+            "Jainam position book error: %s",
+            position_data.get("description") or position_data.get("message"),
+        )
+        return []
 
     position_data = position_data["result"]
 
@@ -272,7 +281,12 @@ def map_position_data(position_data):
 
 def transform_positions_data(positions_data):
     # logger.info(f"positions_data: {positions_data}")
-    positions_data = positions_data.get("positionList", [])
+    if isinstance(positions_data, list):
+        raw_positions = positions_data
+    elif isinstance(positions_data, dict):
+        raw_positions = positions_data.get("positionList", [])
+    else:
+        raw_positions = []
     transformed_data = []
     # Define exchange mappings
     exchange_mapping = {
@@ -283,13 +297,13 @@ def transform_positions_data(positions_data):
         "MCXFO": "MCX",
         "NSECD": "CDS",
     }
-    if not isinstance(positions_data, list):
+    if not isinstance(raw_positions, list):
         logger.error(
-            f"Error: positions_data is not a list. Received: {{type(positions_data)}} - {positions_data}"
+            f"Error: positions_data is not a list. Received: {{type(raw_positions)}} - {raw_positions}"
         )
         return transformed_data
 
-    for position in positions_data:
+    for position in raw_positions:
         if not isinstance(position, dict):  # Ensure it's a dictionary
             logger.info(f"Skipping invalid position: {position}")
             continue

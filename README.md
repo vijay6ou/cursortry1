@@ -21,7 +21,7 @@ cp .sample.env .env
 uv run app.py
 ```
 
-The OpenAlgo app is at `http://127.0.0.1:5000`. Restart after changing `.env` (API keys, `REDIRECT_URL`, or `JAINAM_*`); the running process does not reload those values. Apex FO is a separate process:
+The OpenAlgo app is at `http://127.0.0.1:5000`. Restart the app after changing `.env` (API keys, `REDIRECT_URL`, or `JAINAM_*`). The running process does not reload those values. Jainam dealer accounts use `/portfolio/dealerpositions` (not the investor position book).
 
 ```bash
 cd options-trading && ./start.sh
