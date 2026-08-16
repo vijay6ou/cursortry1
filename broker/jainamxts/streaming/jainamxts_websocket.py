@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import requests
 import socketio
 
-from broker.jainamxts.baseurl import BASE_URL, INTERACTIVE_URL, MARKET_DATA_URL
+from broker.jainamxts.baseurl import get_base_url, get_market_data_url, get_market_prefix
 
 
 class JainamXTSWebSocketClient:
@@ -17,16 +17,9 @@ class JainamXTSWebSocketClient:
     Based on the XTS Python SDK architecture using Socket.IO
     """
 
-    # Base URL
-    BASE_URL = BASE_URL
-
     # Socket.IO endpoints - Updated based on XTS API documentation
     # JainamXTS only has /apibinarymarketdata endpoint (no /apimarketdata)
     SOCKET_PATH = "/apibinarymarketdata/socket.io"
-    API_BASE_URL = f"{MARKET_DATA_URL}/instruments/subscription"
-    API_UNSUBSCRIBE_URL = (
-        f"{MARKET_DATA_URL}/instruments/subscription"  # Same endpoint, different method
-    )
 
     # Available Actions
     SUBSCRIBE_ACTION = 1
@@ -57,7 +50,10 @@ class JainamXTSWebSocketClient:
         self.api_key = api_key
         self.api_secret = api_secret
         self.user_id = user_id
-        self.base_url = base_url or self.BASE_URL
+        self.base_url = base_url or get_base_url()
+        self.SOCKET_PATH = f"/{get_market_prefix()}/socket.io"
+        self.API_BASE_URL = f"{get_market_data_url()}/instruments/subscription"
+        self.API_UNSUBSCRIBE_URL = self.API_BASE_URL
 
         # Authentication tokens
         self.market_data_token = None

@@ -4,13 +4,30 @@ This repository is a **working copy** of [marketcalls/openalgo](https://github.c
 
 Imported from `main` at OpenAlgo `v2.0.2.0`. Local secrets stay in `.env` (never committed).
 
+OpenAlgo is **not** limited to 5 brokers. This copy includes **35 broker plugins**. One running instance uses **one active broker**, chosen by `REDIRECT_URL` (for example `/zerodha/callback` or `/jainamxts/callback`).
+
+The Jainam SMPA live adapter from [cursortry1](https://github.com/vijay6ou/cursortry1) Apex FO is in this repo in two places:
+
+- `options-trading/` — the Apex FO desk (Jainam LIVE + Simulator) already built in cursortry1
+- OpenAlgo `broker/jainamxts` — same SMPA gateway when you set the optional `JAINAM_*` vars below
+
 ```bash
 cp .sample.env .env
-# Replace <broker> in REDIRECT_URL, e.g. http://127.0.0.1:5000/zerodha/callback
+# Pick the active OpenAlgo broker, e.g.:
+#   REDIRECT_URL = 'http://127.0.0.1:5000/jainamxts/callback'
+# Optional SMPA override (cursortry1 Jainam live gateway):
+#   JAINAM_BASE_URL = 'https://smpa.jainam.in:6543'
+#   JAINAM_HOSTLOOKUP_URL = 'https://smpa.jainam.in:6543/hostlookup'
 uv run app.py
 ```
 
-The app is at `http://127.0.0.1:5000`. Broker API keys are optional to bring the process up.
+The OpenAlgo app is at `http://127.0.0.1:5000`. Apex FO is a separate process:
+
+```bash
+cd options-trading && ./start.sh
+# UI  http://127.0.0.1:5173
+# API http://127.0.0.1:8000/docs
+```
 
 ---
 

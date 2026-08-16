@@ -8,7 +8,7 @@ import pytz
 from flask import session
 
 from broker.jainamxts.api.auth_api import get_feed_token as refresh_feed_token
-from broker.jainamxts.baseurl import MARKET_DATA_URL
+from broker.jainamxts.baseurl import get_market_data_url
 from broker.jainamxts.database.master_contract_db import SymToken, db_session
 from database.auth_db import get_feed_token
 from database.token_db import get_br_symbol, get_brexchange, get_oa_symbol
@@ -32,7 +32,7 @@ def get_api_response(endpoint, auth, method="GET", payload="", feed_token=None, 
 
     headers = {"authorization": FEED_TOKEN, "Content-Type": "application/json"}
 
-    base_url = MARKET_DATA_URL  # Default to market data URL
+    base_url = get_market_data_url()  # Default to market data URL
 
     url = f"{base_url}{endpoint}"
 

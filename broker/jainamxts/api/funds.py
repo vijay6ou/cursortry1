@@ -4,7 +4,7 @@ import http.client
 import json
 import os
 
-from broker.jainamxts.baseurl import INTERACTIVE_URL
+from broker.jainamxts.baseurl import get_interactive_url
 from utils.httpx_client import get_httpx_client
 from utils.logging import get_logger
 
@@ -20,7 +20,7 @@ def get_margin_data(auth_token):
 
     headers = {"authorization": auth_token, "Content-Type": "application/json"}
     logger.debug("Fetching funds with headers")
-    response = client.get(f"{INTERACTIVE_URL}/user/balance", headers=headers)
+    response = client.get(f"{get_interactive_url()}/user/balance", headers=headers)
 
     margin_data = response.json()
 

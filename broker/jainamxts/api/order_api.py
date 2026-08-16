@@ -6,7 +6,7 @@ import time
 
 import httpx
 
-from broker.jainamxts.baseurl import INTERACTIVE_URL
+from broker.jainamxts.baseurl import get_interactive_url
 from broker.jainamxts.mapping.transform_data import (
     map_product_type,
     reverse_map_product_type,
@@ -33,7 +33,7 @@ def get_api_response(endpoint, auth, method="GET", payload=""):
         "Content-Type": "application/json",
     }
 
-    url = f"{INTERACTIVE_URL}{endpoint}"
+    url = f"{get_interactive_url()}{endpoint}"
 
     # logger.debug(f"Request URL: {url}")
     # logger.debug(f"Headers: {headers}")
@@ -182,7 +182,7 @@ def place_order_api(data, auth):
     client = get_httpx_client()
 
     # Make the request using the shared client
-    response = client.post(f"{INTERACTIVE_URL}/orders", headers=headers, json=newdata)
+    response = client.post(f"{get_interactive_url()}/orders", headers=headers, json=newdata)
 
     # Add status attribute for compatibility
     response.status = response.status_code
@@ -368,7 +368,7 @@ def cancel_order(orderid, auth):
     payload = json.dumps({"appOrderID": orderid, "orderUniqueIdentifier": "openalgo"})
 
     # Make the request using the shared client
-    response = client.delete(f"{INTERACTIVE_URL}/orders?appOrderID={orderid}", headers=headers)
+    response = client.delete(f"{get_interactive_url()}/orders?appOrderID={orderid}", headers=headers)
     # Add status attribute for compatibility with the existing codebase
     response.status = response.status_code
 
@@ -407,7 +407,7 @@ def modify_order(data, auth):
     payload = json.dumps(transformed_data)
 
     # Make the request using the shared client
-    response = client.put(f"{INTERACTIVE_URL}/orders", headers=headers, content=payload)
+    response = client.put(f"{get_interactive_url()}/orders", headers=headers, content=payload)
 
     # Add status attribute for compatibility with the existing codebase
     response.status = response.status_code

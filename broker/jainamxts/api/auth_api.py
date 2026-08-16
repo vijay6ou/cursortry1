@@ -4,7 +4,12 @@ import os
 import httpx
 import requests
 
-from broker.jainamxts.baseurl import INTERACTIVE_URL, MARKET_DATA_URL
+from broker.jainamxts.baseurl import (
+    get_interactive_url,
+    get_market_data_url,
+    get_unique_key,
+    maybe_hostlookup,
+)
 from utils.httpx_client import get_httpx_client
 from utils.logging import get_logger
 
@@ -19,16 +24,20 @@ def authenticate_broker(request_token):
         BROKER_API_KEY = os.getenv("BROKER_API_KEY")
         BROKER_API_SECRET = os.getenv("BROKER_API_SECRET")
 
+        unique_key = maybe_hostlookup(client)
+
         # Make POST request to get the final token
         payload = {
             "appKey": BROKER_API_KEY,
             "secretKey": BROKER_API_SECRET,
             "accessToken": request_token,
         }
+        if unique_key or get_unique_key():
+            payload["uniqueKey"] = unique_key or get_unique_key()
 
         headers = {"Content-Type": "application/json"}
 
-        session_url = f"{INTERACTIVE_URL}/user/session"
+        session_url = f"{get_interactive_url()}/user/session"
         response = client.post(session_url, json=payload, headers=headers)
 
         if response.status_code == 200:
@@ -78,7 +87,7 @@ def get_feed_token():
         feed_headers = {"Content-Type": "application/json"}
 
         # Get feed token
-        feed_url = f"{MARKET_DATA_URL}/auth/login"
+        feed_url = f"{get_market_data_url()}/auth/login"
         client = get_httpx_client()
         feed_response = client.post(feed_url, json=feed_payload, headers=feed_headers)
 

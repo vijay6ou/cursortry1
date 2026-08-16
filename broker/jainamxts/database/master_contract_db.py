@@ -14,7 +14,7 @@ from sqlalchemy import Column, Float, Index, Integer, Sequence, String
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import scoped_session, sessionmaker
 
-from broker.jainamxts.baseurl import MARKET_DATA_URL
+from broker.jainamxts.baseurl import get_market_data_url
 from database.auth_db import get_auth_token
 from database.engine_factory import create_db_engine
 from extensions import socketio  # Import SocketIO
@@ -103,7 +103,7 @@ def download_csv_jainamxts_data(output_path):
     for segment in exchange_segments:
         payload = json.dumps({"exchangeSegmentList": [segment]})
         response = client.post(
-            f"{MARKET_DATA_URL}/instruments/master", headers=headers, content=payload
+            f"{get_market_data_url()}/instruments/master", headers=headers, content=payload
         )
         if response.status_code != 200:
             raise Exception(f"Failed to download {segment}. Status: {response.status_code}")
@@ -142,7 +142,7 @@ def fetch_index_list():
     index_data = []
 
     for segment in exchange_segments:
-        url = f"{MARKET_DATA_URL}/instruments/indexlist?exchangeSegment={segment}"
+        url = f"{get_market_data_url()}/instruments/indexlist?exchangeSegment={segment}"
         response = client.get(url, headers=headers)
 
         if response.status_code != 200:
