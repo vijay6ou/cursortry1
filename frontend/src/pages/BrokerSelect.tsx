@@ -57,6 +57,7 @@ interface BrokerConfig {
   broker_name: string
   broker_api_key: string
   redirect_url: string
+  broker_auth_error?: string
 }
 
 // Helper function to get Flattrade API key
@@ -98,6 +99,9 @@ export default function BrokerSelect() {
           setBrokerConfig(data)
           // Auto-select the configured broker
           setSelectedBroker(data.broker_name)
+          if (data.broker_auth_error) {
+            setError(data.broker_auth_error)
+          }
         } else {
           setError(data.message || 'Failed to load broker configuration')
         }

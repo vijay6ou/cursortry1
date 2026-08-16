@@ -477,11 +477,13 @@ def handle_auth_failure(error_message, forward_url="broker.html"):
     Returns JSON for AJAX requests, redirect for OAuth callbacks.
     """
     logger.error(f"Authentication error: {error_message}")
+    session["broker_auth_error"] = error_message
     if is_ajax_request():
         return jsonify({"status": "error", "message": error_message}), 401
     else:
-        # For OAuth callbacks, redirect to broker selection with error
-        return redirect(url_for("auth.broker_login"))
+        # Land on the React broker page directly so the session error survives
+        # the extra /auth/broker -> /broker redirect hop.
+        return redirect("/broker")
 
 
 def get_feed_token():

@@ -133,14 +133,16 @@ def get_broker_config():
     # Return full config only for authenticated users
     if "user" in session:
         BROKER_API_KEY = os.getenv("BROKER_API_KEY")
-        return jsonify(
-            {
-                "status": "success",
-                "broker_name": broker_name,
-                "broker_api_key": BROKER_API_KEY,
-                "redirect_url": REDIRECT_URL,
-            }
-        )
+        payload = {
+            "status": "success",
+            "broker_name": broker_name,
+            "broker_api_key": BROKER_API_KEY,
+            "redirect_url": REDIRECT_URL,
+        }
+        auth_error = session.pop("broker_auth_error", None)
+        if auth_error:
+            payload["broker_auth_error"] = auth_error
+        return jsonify(payload)
 
     # Unauthenticated: return broker name only so the login button is visible
     return jsonify(

@@ -1,8 +1,4 @@
-import hashlib
 import os
-
-import httpx
-import requests
 
 from broker.jainamxts.baseurl import (
     get_interactive_url,
@@ -16,6 +12,19 @@ from utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+def _broker_error_message(response, fallback: str) -> str:
+    try:
+        detail = response.json()
+    except Exception:
+        text = (getattr(response, "text", None) or "").strip()
+        return text[:300] if text else fallback
+    return (
+        detail.get("description")
+        or detail.get("message")
+        or fallback
+    )
+
+
 def authenticate_broker(request_token):
     try:
         # Get the shared httpx client
@@ -23,14 +32,17 @@ def authenticate_broker(request_token):
         # Fetching the necessary credentials from environment variables
         BROKER_API_KEY = os.getenv("BROKER_API_KEY")
         BROKER_API_SECRET = os.getenv("BROKER_API_SECRET")
+        source = (os.getenv("JAINAM_SOURCE") or "WebAPI").strip() or "WebAPI"
 
         unique_key = maybe_hostlookup(client)
 
-        # Make POST request to get the final token
+        # XTS / SMPA session login is appKey + secretKey + source.
+        # uniqueKey is required after HostLookup. Do not send a dummy accessToken
+        # (the callback used to pass the literal "jainamxts", which Jainam rejects).
         payload = {
             "appKey": BROKER_API_KEY,
             "secretKey": BROKER_API_SECRET,
-            "accessToken": request_token,
+            "source": source,
         }
         if unique_key or get_unique_key():
             payload["uniqueKey"] = unique_key or get_unique_key()
@@ -38,6 +50,11 @@ def authenticate_broker(request_token):
         headers = {"Content-Type": "application/json"}
 
         session_url = f"{get_interactive_url()}/user/session"
+        logger.info(
+            "Jainam interactive login POST %s uniqueKey=%s",
+            session_url,
+            bool(payload.get("uniqueKey")),
+        )
         response = client.post(session_url, json=payload, headers=headers)
 
         if response.status_code == 200:
@@ -53,19 +70,18 @@ def authenticate_broker(request_token):
 
                 return token, feed_token, user_id, None
 
-            else:
-                # Access token not present in the response
-                return (
-                    None,
-                    None,
-                    None,
-                    "Authentication succeeded but no access token was returned. Please check the response.",
-                )
-        else:
-            # Handling errors from the API
-            error_detail = response.json()
-            error_message = error_detail.get("message", "Authentication failed. Please try again.")
+            error_message = _broker_error_message(
+                response, "Authentication failed. Please try again."
+            )
             return None, None, None, f"API error: {error_message}"
+
+        error_message = _broker_error_message(
+            response, "Authentication failed. Please try again."
+        )
+        logger.warning(
+            "Jainam session login HTTP %s: %s", response.status_code, error_message
+        )
+        return None, None, None, f"API error: {error_message}"
 
     except Exception as e:
         return None, None, None, f"Error during authentication: {str(e)}"
@@ -81,7 +97,7 @@ def get_feed_token():
         feed_payload = {
             "secretKey": BROKER_API_SECRET_MARKET,
             "appKey": BROKER_API_KEY_MARKET,
-            "source": "WebAPI",
+            "source": (os.getenv("JAINAM_SOURCE") or "WebAPI").strip() or "WebAPI",
         }
 
         feed_headers = {"Content-Type": "application/json"}
@@ -100,11 +116,13 @@ def get_feed_token():
                 user_id = feed_result["result"].get("userID")
                 logger.debug("Feed token received successfully")
             else:
-                return None, None, "Feed token request failed. Please check the response."
+                error_message = _broker_error_message(
+                    feed_response, "Feed token request failed. Please check the response."
+                )
+                return None, None, error_message
         else:
-            feed_error_detail = feed_response.json()
-            feed_error_message = feed_error_detail.get(
-                "description", "Feed token request failed. Please try again."
+            feed_error_message = _broker_error_message(
+                feed_response, "Feed token request failed. Please try again."
             )
             return None, None, f"API Error (Feed): {feed_error_message}"
 
