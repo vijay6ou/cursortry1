@@ -2,7 +2,15 @@
 
 This repository is a **working copy** of [marketcalls/openalgo](https://github.com/marketcalls/openalgo) (AGPL-3.0) so we can develop independently of upstream. Upstream remains the source project; this copy keeps the original license and attribution.
 
-Imported from `main` at OpenAlgo `v2.0.2.0`. Local secrets stay in `.env` (never committed). Start from `.sample.env`.
+Imported from `main` at OpenAlgo `v2.0.2.0`. Local secrets stay in `.env` (never committed).
+
+```bash
+cp .sample.env .env
+# Replace <broker> in REDIRECT_URL, e.g. http://127.0.0.1:5000/zerodha/callback
+uv run app.py
+```
+
+The app is at `http://127.0.0.1:5000`. Broker API keys are optional to bring the process up.
 
 ---
 
